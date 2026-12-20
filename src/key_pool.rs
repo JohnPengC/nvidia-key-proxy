@@ -163,6 +163,10 @@ impl KeyStateHandle {
         disable_after: Duration,
     ) -> (u32, bool, bool) {
         let mut guard = self.inner.write().await;
+        // 迟到的鉴权失败不能把限流冷却改成探测成功即可解除的禁用。
+        if matches!(guard.state, KeyState::Cooling { .. } | KeyState::Expired) {
+            return (guard.fail_count, false, false);
+        }
         guard.fail_count += 1;
         let fail_count = guard.fail_count;
         if matches!(guard.state, KeyState::Disabled { .. }) {
@@ -833,6 +837,7 @@ impl KeyPool {
             {
                 let mut guard = handle.inner.write().await;
                 let ready_at = match guard.state {
+                    KeyState::Cooling { .. } | KeyState::Expired => return,
                     KeyState::Disabled { ready_at } if ready_at > new_ready_at => ready_at,
                     _ => new_ready_at,
                 };
@@ -969,10 +974,7 @@ impl KeyPool {
 
     /// 将 key 标记为坏（收到 429/403）并进入冷却。
     ///
-    /// 若上游要求的 Retry-After 长于 `cooldown.max_seconds`，我们把它截断到
-    /// `max_seconds`，以避免单个 key 把池抽干到无上限的时间。这是有意的
-    /// 策略选择。
-    ///
+    /// 上游明确要求的等待时间独立于本地冷却上限。
     /// 若该 key 已在 Cooling，只有当新的 `ready_at` 会**延长**既有冷却时
     /// 才应用它 —— 绝不缩短。并发的 429 带着长 Retry-After，可能在数秒后
     /// 紧接着又来一个带更短（或没有）Retry-After；没有这条取最大值规则，
@@ -985,8 +987,20 @@ impl KeyPool {
             drop(read_guard);
             let base = self.config.cooldown.base_seconds;
             let max = self.config.cooldown.max_seconds;
-            let delay = retry_after.unwrap_or(base).min(max);
-            let new_ready_at = Instant::now() + Duration::from_secs(delay);
+            let delay = retry_after.unwrap_or(base.min(max));
+            if delay > max {
+                warn!(delay, max, "上游等待时间超过本地冷却上限，按上游要求等待");
+            }
+            let now = Instant::now();
+            let new_ready_at = now
+                .checked_add(Duration::from_secs(delay))
+                .unwrap_or_else(|| {
+                    warn!(
+                        delay,
+                        "冷却时间超出时钟范围，将密钥隔离 100 年，请检查上游响应"
+                    );
+                    now + Duration::from_secs(100 * 365 * 86400)
+                });
             // 「永不缩短」的读-比较-写必须落在**同一把写锁**内：此前先读锁读
             // 旧 ready_at、放锁、再写锁写入，两个并发 mark_bad（429 带长
             // Retry-After 与 403 无 Retry-After 竞争）都可能读到同一个旧值，
@@ -1178,11 +1192,11 @@ impl KeyPool {
                 KeyState::Active => ("active".to_string(), None),
                 KeyState::Cooling { ready_at } => (
                     "cooling".to_string(),
-                    Some(ready_at.saturating_duration_since(now).as_secs()),
+                    Some(ready_at.saturating_duration_since(now).as_secs_f64().ceil() as u64),
                 ),
                 KeyState::Disabled { ready_at } => (
                     "disabled".to_string(),
-                    Some(ready_at.saturating_duration_since(now).as_secs()),
+                    Some(ready_at.saturating_duration_since(now).as_secs_f64().ceil() as u64),
                 ),
                 KeyState::Expired => ("expired".to_string(), None),
             };
@@ -1341,6 +1355,7 @@ mod retry_state_machine_tests {
             retry: crate::config::RetryConfig::default(),
             model_aliases: std::collections::HashMap::new(),
             model_fallbacks: Default::default(),
+            model_capabilities: Default::default(),
             model_fallback_timeout_seconds: 0,
             allow_local_base_url: false,
             auth: AuthConfig::default(),
@@ -1652,6 +1667,7 @@ mod score_selection_tests {
             retry: crate::config::RetryConfig::default(),
             model_aliases: std::collections::HashMap::new(),
             model_fallbacks: Default::default(),
+            model_capabilities: Default::default(),
             model_fallback_timeout_seconds: 0,
             allow_local_base_url: false,
             auth: AuthConfig::default(),
@@ -1884,8 +1900,8 @@ mod score_selection_tests {
     #[tokio::test]
     async fn mark_bad_preserves_longer_existing_cooldown() {
         let pool = build_pool_with_keys(&["k1"], 100.0, 10);
-        // 第一次标记：长 Retry-After，被截断到 max_seconds（2s）。
-        pool.mark_bad("k1", Some(60)).await;
+        let earliest = Instant::now() + Duration::from_secs(1200);
+        pool.mark_bad("k1", Some(1200)).await;
         let ready_at_1 = {
             let h = pool.inner.read().await.get("k1").cloned().unwrap();
             let g = h.inner.read().await;
@@ -1894,6 +1910,11 @@ mod score_selection_tests {
                 _ => panic!("must be Cooling after first mark_bad"),
             }
         };
+        assert!(ready_at_1 >= earliest);
+        pool.disable_key("k1").await;
+        pool.mark_failure("k1", 1).await;
+        pool.recover_disabled("k1").await;
+        assert!(pool.acquire_for("model", &[]).await.is_none());
         // 第二次标记：短冷却（None → base=1s），严格早于第一次设置的值。
         // 不得把 ready_at 提前。
         pool.mark_bad("k1", None).await;
@@ -1909,6 +1930,8 @@ mod score_selection_tests {
             ready_at_2, ready_at_1,
             "second mark_bad with a shorter cooldown must not shorten the existing one"
         );
+        pool.mark_bad("k1", Some(u64::MAX)).await;
+        assert!(pool.retry_after("model").await.unwrap() > 1200);
     }
 
     /// 回归：冷却到期重新激活（`cool_down_task` 的自动路径，不是 `mark_good`）
@@ -2016,14 +2039,13 @@ mod score_selection_tests {
             let g = h.inner.read().await;
             assert!(matches!(g.state, KeyState::Cooling { .. }));
         }
-        // 模拟"取写锁窗口里 mark_bad 推远 ready_at"：用大 Retry-After（受
-        // max_seconds=2 限幅，故推到 ~now+2s）。注意不要在读锁持有期调写操作。
+        // 模拟获取写锁前上游再次延长冷却。
         pool.mark_bad("k1", Some(10_000)).await;
         {
             let g = h.inner.read().await;
             assert!(
                 matches!(g.state, KeyState::Cooling { ready_at } if ready_at > Instant::now() + Duration::from_secs(1)),
-                "after re-mark_bad with long retry_after (clamped to max_seconds=2), ready_at must be ~2s out, got {:?}",
+                "after re-mark_bad the cooldown must remain active, got {:?}",
                 g.state
             );
         }
@@ -2080,6 +2102,7 @@ mod runtime_key_tests {
             retry: crate::config::RetryConfig::default(),
             model_aliases: std::collections::HashMap::new(),
             model_fallbacks: Default::default(),
+            model_capabilities: Default::default(),
             model_fallback_timeout_seconds: 0,
             allow_local_base_url: false,
             auth: AuthConfig::default(),

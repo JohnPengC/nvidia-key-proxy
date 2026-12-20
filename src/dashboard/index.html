@@ -20,9 +20,16 @@
   <div role="alert" id="notice" hidden></div>
   <section class="cards" aria-label="运行指标">
     <article><div>累计请求 <span>HTTP</span></div><strong id="requests">—</strong><small id="retry">含转发前校验</small></article>
-    <article><div>请求成功率 <span>2xx</span></div><strong id="rate">—</strong><small id="errors">按已返回的请求计算</small></article>
+    <article><div>HTTP 成功率 <span>2xx</span></div><strong id="rate">—</strong><small id="errors">按已返回的请求计算</small></article>
     <article><div>平均响应耗时 <span>SEC</span></div><strong id="latency">—</strong><small>截至响应头交付</small></article>
     <article><div>模型切换 <span>FAILOVER</span></div><strong id="failovers">—</strong><small id="tokens">累计 token 用量</small></article>
+  </section>
+  <section class="streams" aria-label="SSE 结束统计">
+    <h2>流式回答</h2>
+    <span>已结束 <b id="completed">—</b></span>
+    <span>上游错误 <b id="upstream_error">—</b></span>
+    <span>结束未确认 <b id="unconfirmed">—</b></span>
+    <span>传输中断 <b id="interrupted">—</b></span>
   </section>
   <div class="panels">
     <section class="chart">

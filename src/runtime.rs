@@ -43,6 +43,7 @@ fn compatible(old: &Config, next: &Config) -> bool {
         keys,
         model_aliases,
         model_fallbacks,
+        model_capabilities,
         model_fallback_timeout_seconds,
         retry,
         request_timeout_seconds,
@@ -97,10 +98,10 @@ impl AppState {
         if cur.config == next {
             return Ok(());
         }
-        let proxy = cur.proxy.reconfigured(&cur.config, &next);
         if cur.config.keys != next.keys {
             self.key_pool.reconcile(&next.keys).await;
         }
+        let proxy = cur.proxy.reconfigured(&next);
         cur.config = next;
         cur.proxy = Arc::new(proxy);
         cur.version += 1;

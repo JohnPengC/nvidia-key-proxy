@@ -109,6 +109,9 @@ function render(data){
   set('latency',s.avg_seconds===null?'—':s.avg_seconds<1?(s.avg_seconds*1000).toFixed(1)+' ms':s.avg_seconds.toFixed(2)+' s');
   set('failovers',fmt(s.failovers));
   set('tokens',fmt(s.tokens)+' tokens');
+  for(const key of ['completed','upstream_error','unconfirmed','interrupted']){
+    set(key,fmt(s.sse[key]));
+  }
   historyData=data.history;
   graph();pool(data.keys);routes(data.routes);
 }

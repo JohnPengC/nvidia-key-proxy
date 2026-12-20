@@ -11,6 +11,17 @@ fn host_of_url(url: &reqwest::Url) -> &str {
     url.host_str().unwrap_or_default().trim_matches(['[', ']'])
 }
 
+/// 仅用于筛选备用目标。未声明时沿用已有路由行为。
+#[derive(Deserialize, PartialEq, Clone, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCapabilities {
+    pub tools: Option<bool>,
+    pub images: Option<bool>,
+    pub audio: Option<bool>,
+    pub structured_output: Option<bool>,
+    pub streaming: Option<bool>,
+}
+
 #[derive(Deserialize, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -47,6 +58,8 @@ pub struct Config {
     /// 只接受最终上游 ID，顺序尝试，不递归展开。
     #[serde(default)]
     pub model_fallbacks: std::collections::HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub model_capabilities: std::collections::HashMap<String, ModelCapabilities>,
     /// 只在有备用目标和重试预算时限制等待上游响应头的时长。
     #[serde(default)]
     pub model_fallback_timeout_seconds: u64,
@@ -267,7 +280,7 @@ pub struct Config {
     #[serde(default)]
     pub concurrency_limit_per_model: std::collections::HashMap<String, u32>,
 
-    /// 为拿到一个并发信号量槽位而等待的最长时间（毫秒）。
+    /// 为拿到一个并发槽位而等待的最长时间（毫秒）。
     /// 若队列满这么久仍无槽位，则带 Retry-After 返回 503。
     /// 默认 5000（5s）。可通过 `NVIDIA_CONCURRENCY_QUEUE_TIMEOUT_MS` 覆盖。
     #[serde(default = "default_concurrency_queue_timeout_ms")]
@@ -864,20 +877,22 @@ impl Config {
             return Err("非回环监听须开启 auth.enabled，或显式配置 auth.allow_unauthenticated_public = true".into());
         }
         self.model_limits()?;
+        let valid_target = |id: &String| {
+            !id.is_empty()
+                && id.len() <= 256
+                && id.bytes().all(|b| b.is_ascii_graphic())
+                && self.model_aliases.get(id).is_none_or(|target| target == id)
+        };
+        if !self.model_capabilities.keys().all(valid_target) {
+            return Err("model_capabilities 须使用真实模型 ID".into());
+        }
         for (primary, backups) in &self.model_fallbacks {
             let mut seen = std::collections::HashSet::new();
             if backups.is_empty()
                 || backups.len() > 4
-                || std::iter::once(primary).chain(backups).any(|id| {
-                    id.is_empty()
-                        || id.len() > 256
-                        || !id.bytes().all(|b| b.is_ascii_graphic())
-                        || !seen.insert(id)
-                        || self
-                            .model_aliases
-                            .get(id)
-                            .is_some_and(|target| target != id)
-                })
+                || std::iter::once(primary)
+                    .chain(backups)
+                    .any(|id| !valid_target(id) || !seen.insert(id))
             {
                 return Err(
                     "model_fallbacks 须使用真实模型 ID，配置 1 到 4 个互异且不同于主模型的备用目标"
@@ -1029,13 +1044,9 @@ impl Config {
                     .into(),
             );
         }
-        // `max_seconds < base_seconds`：`mark_bad` 里有 `delay =
-        // retry_after.min(max)`，max < base 时会把上游要求冷却 600s 的请求夹成
-        // 几秒，违背退避请求。允许时上游反向打脸，挂载期回不可用。允许相等。
         if self.cooldown.max_seconds < self.cooldown.base_seconds {
             return Err(format!(
-                "cooldown.max_seconds={} must be >= cooldown.base_seconds={} \
-                 (smaller max silently overrides longer upstream Retry-After).",
+                "cooldown.max_seconds={} must be >= cooldown.base_seconds={}.",
                 self.cooldown.max_seconds, self.cooldown.base_seconds
             )
             .into());
@@ -1536,6 +1547,7 @@ mod config_validation_tests {
             retry: RetryConfig::default(),
             model_aliases: std::collections::HashMap::new(),
             model_fallbacks: Default::default(),
+            model_capabilities: Default::default(),
             model_fallback_timeout_seconds: 0,
             allow_local_base_url: false,
             auth: AuthConfig::default(),

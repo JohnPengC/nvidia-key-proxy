@@ -4,9 +4,12 @@ use warp::test::request;
 use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
 const KEY: &str = "nvapi-local-operations";
 fn cfg(url: &str) -> Config {
+    cfg_with_rules(url, "")
+}
+fn cfg_with_rules(url: &str, rules: &str) -> Config {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| std::env::set_var("FAILURE_LOG_DISABLE", "1"));
-    let mut c: Config = toml::from_str(
+    let mut c: Config = toml::from_str(&format!(
         r#"
         allow_local_base_url=true
         [model_aliases]
@@ -15,8 +18,8 @@ fn cfg(url: &str) -> Config {
         main=["backup","third"]
         [retry]
         max_retries=1
-    "#,
-    )
+    {rules}"#,
+    ))
     .unwrap();
     c.keys = vec![KEY.into()];
     c.base_url = url.into();
@@ -245,6 +248,14 @@ async fn no_model_replay_after_sse_commit() {
         .await;
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["x-proxy-failover"], "0");
+    let stats = request()
+        .header("host", "localhost")
+        .remote_addr("127.0.0.1:1234".parse().unwrap())
+        .path("/dashboard/api")
+        .reply(&routes)
+        .await;
+    let data: Value = serde_json::from_slice(stats.body()).unwrap();
+    assert_eq!(data["stats"]["sse"]["upstream_error"], 1);
     assert_eq!(up.received_requests().await.unwrap().len(), 1);
 }
 
@@ -331,4 +342,69 @@ async fn backup_must_share_total_attempt_budget() {
     assert_eq!(r.status(), 504);
     assert_eq!(r.headers()["x-proxy-model"], "backup");
     assert_eq!(up.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn compatible_backup_uses_the_last_attempt_and_reload_can_rule_it_out() {
+    let up = upstream(503).await;
+    let config = |rules: &str| {
+        let mut c = cfg_with_rules(&up.uri(), rules);
+        c.probe_before_503_retry = false;
+        c
+    };
+    let rules = "[model_capabilities.backup]\ntools=false";
+    let c = config(rules);
+    let state = AppState::new(c.clone());
+    let routes = build_routes(&state);
+    let body = json!({"model":"chat","tools":[{"type":"function","function":{"name":"ping","description":"ping","parameters":{"type":"object"}}}]});
+    let send = || {
+        request()
+            .method("POST")
+            .path("/v1/chat/completions")
+            .json(&body)
+    };
+    let r = send().reply(&routes).await;
+    assert_eq!(r.headers()["x-proxy-model"], "third");
+    let calls = up.received_requests().await.unwrap();
+    assert_eq!(calls.len(), 2);
+    for call in &calls {
+        assert_eq!(call.body_json::<Value>().unwrap()["tools"], body["tools"]);
+    }
+    let c = config(&format!("{rules}\n[model_capabilities.third]\ntools=false"));
+    state.reload(c).await.unwrap();
+    let r = send().reply(&routes).await;
+    assert_eq!(r.status(), 503);
+    assert_eq!(up.received_requests().await.unwrap().len(), 3);
+    assert_eq!(
+        chat().reply(&routes).await.headers()["x-proxy-model"],
+        "backup"
+    );
+}
+
+#[tokio::test]
+async fn explicit_wait_survives_local_cap_on_auth_quota_and_server_errors() {
+    for status in [401, 403, 429, 500, 502, 503, 504] {
+        let up = MockServer::start().await;
+        Mock::given(matchers::method("POST"))
+            .respond_with(ResponseTemplate::new(status).insert_header("retry-after", "1200"))
+            .mount(&up)
+            .await;
+        let mut c = cfg(&up.uri());
+        c.cooldown.base_seconds = 1;
+        c.cooldown.max_seconds = 2;
+        let state = AppState::new(c);
+        let routes = build_routes(&state);
+        let first = chat().reply(&routes).await;
+        assert_eq!(first.status(), status);
+        assert_eq!(first.headers()["retry-after"], "1200");
+        let second = chat().reply(&routes).await;
+        assert_eq!(second.status(), 503, "after {status}");
+        let remaining = second.headers()["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert!(remaining > 1190, "after {status}");
+        assert_eq!(up.received_requests().await.unwrap().len(), 1);
+    }
 }

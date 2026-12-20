@@ -82,3 +82,12 @@ admin_token = ""
 # 启用前确认备用模型支持当前请求的工具、图片与上下文长度。
 # [model_fallbacks]
 # "z-ai/glm-5.3-flash" = ["qwen/qwen4-35b-a3b"]
+
+# 可选。只筛选备用目标，按实际验证结果填写，下面是虚构的文本目标。
+# false 表示携带该类输入或要求时跳过它。未声明的能力仍可尝试。
+# [model_capabilities."vendor/text-only"]
+# tools = false
+# images = false
+# audio = false
+# structured_output = false
+# streaming = true

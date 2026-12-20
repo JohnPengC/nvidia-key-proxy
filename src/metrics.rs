@@ -5,6 +5,14 @@ use prometheus::{
     Counter, CounterVec, Gauge, GaugeVec, Histogram,
 };
 
+/// Prometheus 的注册表跨配置版本保留，标签预算也必须覆盖整个进程。
+pub(crate) fn admit_model_label(model: &str) -> bool {
+    use std::{collections::HashSet, sync::Mutex};
+    static LABELS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let mut labels = LABELS.get_or_init(Default::default).lock().unwrap();
+    labels.contains(model) || (labels.len() < 256 && labels.insert(model.to_owned()))
+}
+
 pub(crate) fn failure_log_dropped() -> &'static Counter {
     static DROPPED: OnceLock<Counter> = OnceLock::new();
     DROPPED.get_or_init(|| {
@@ -363,6 +371,18 @@ impl Metrics {
     }
 }
 
+pub(crate) fn sse_outcomes() -> &'static CounterVec {
+    static SSE: OnceLock<CounterVec> = OnceLock::new();
+    SSE.get_or_init(|| {
+        register_counter_vec!(
+            "proxy_sse_outcomes_total",
+            "SSE 回答的结束情况",
+            &["outcome"]
+        )
+        .unwrap()
+    })
+}
+
 pub(crate) fn observe_body(outcome: &str, seconds: f64) {
     static DURATION: OnceLock<prometheus::HistogramVec> = OnceLock::new();
     DURATION
@@ -452,10 +472,13 @@ pub(crate) fn sample() -> [u64; 4] {
 pub(crate) fn overview() -> serde_json::Value {
     let latency = request_latency();
     let count = latency.get_sample_count();
+    let sse = |outcome| sse_outcomes().with_label_values(&[outcome]).get() as u64;
     serde_json::json!({
         "requests":request_count().get(),"success":request_success().get(),"errors":request_error().get(),
         "tokens":token_total().get(),"failovers":failovers().get(),"retries":retry_attempt_failure().get(),
         "avg_seconds":if count==0{None}else{Some(latency.get_sample_sum()/count as f64)},
+        "sse":{"completed":sse("completed"),"unconfirmed":sse("unconfirmed"),
+               "upstream_error":sse("upstream_error"),"interrupted":sse("interrupted")},
         "dropped_logs":failure_log_dropped().get()
     })
 }

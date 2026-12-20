@@ -27,7 +27,7 @@ export NVIDIA_CONFIG_PATH="$PWD/config.toml"
 | 首包慢 | 比较队列、响应头及首个正文字段的耗时，客户端首包超时应覆盖服务等待时间 |
 | 200 但流中断 | 查看 `proxy_body_duration_seconds_count` 的 `idle_timeout`、`cancelled`、`read_error`，确认工具调用是否执行后再决定是否重试 |
 
-`/live` 和 `/health` 均不会调用推理接口。开启前置鉴权后，采集指标需提供代理的 Bearer token。管理接口单独使用 admin token。日志可能包含上游返回的错误节选，设置 `FAILURE_LOG_MAX_BYTES` 可轮转，归档保留期限由部署环境管理。
+`/live` 和 `/health` 均不会调用推理接口。开启前置鉴权后，采集指标需提供代理的 Bearer token。管理接口单独使用 admin token。排查流中断时查看 [SSE 结束状态](reference.md#监控面板)。失败日志默认省略上游错误节选。设置 `FAILURE_LOG_MAX_BYTES` 开启轮转，设置 `FAILURE_LOG_MAX_ARCHIVES` 限制[归档数量](reference.md#日志与可观测性)。
 
 ## 热加载范围
 
@@ -35,14 +35,14 @@ export NVIDIA_CONFIG_PATH="$PWD/config.toml"
 
 | 变更 | 生效方式 |
 |---|---|
-| `keys`、`model_aliases`、`model_fallbacks`、`model_fallback_timeout_seconds` | 自动加载 |
+| `keys`、`model_aliases`、`model_fallbacks`、`model_capabilities`、`model_fallback_timeout_seconds` | 自动加载 |
 | 请求及流式超时、`retry`、重试开关和退避、`rate_limiter.token_wait_ms` | 自动加载 |
 | 模型并发、排队超时、输入与输出 token 上限、估算成本、空壳策略、流式 usage 注入 | 自动加载 |
 | 监听、鉴权、上游 URL 与连接池、请求体字节上限、观测设置、限流速率及桶容量、健康检查、冷却及熔断阈值 | 重启 |
 
 若一次保存同时包含两类变更，面板显示需要重启，整个旧版本继续运行。撤回需重启的部分即可恢复热加载。文件被删除、无法读取、TOML 损坏或未通过校验时也会保留旧版本。不会为每次修改自动调用 NVIDIA 推理。
 
-显式变更密钥列表时，生效的完整清单会替代运行时增删的结果。保留密钥继续使用原有令牌桶、冷却和熔断状态。仅调整其他字段不会覆盖管理接口的临时密钥变更。配置变更不主动中断已有流。调整某个并发上限后，旧请求按原许可结束，新请求按照新上限排队，过渡期间总在途数可能暂时超过新上限。
+显式变更密钥列表时，生效的完整清单会替代运行时增删的结果。保留密钥继续使用原有令牌桶、冷却和熔断状态。仅调整其他字段不会覆盖管理接口的临时密钥变更。配置变更不主动中断已有流。下调并发上限时，旧流继续占用名额。在途数降到新上限以下前，新请求会等待或排队超时。扩容和解除上限会唤醒排队请求。
 
 ## 面板读数
 

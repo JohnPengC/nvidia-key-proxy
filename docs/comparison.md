@@ -1,6 +1,6 @@
 # NVIDIA Key Proxy 与四个开源网关的设计对照
 
-建议优先让新用户在没有 NVIDIA 凭据时验证主备切换，并控制失败日志里会留下什么。下一步补齐流式结束状态和备用模型兼容性检查。继续保持[单进程、每把密钥由一个实例管理](design.md)的部署方式，同一把密钥分给多个副本时，各自的令牌桶无法保证合计速率。
+建议优先让新用户在没有 NVIDIA 凭据时验证主备切换，并控制失败日志里会留下什么。本轮已补齐流式结束状态和备用模型能力筛选，后续计划见 [NVIDIA 兼容性路线图](nvidia-roadmap.md)。继续保持[单进程、每把密钥由一个实例管理](design.md)的部署方式，同一把密钥分给多个副本时，各自的令牌桶无法保证合计速率。
 
 以下基于 2026-12-20 查阅的官方文档和公开源码。优先级与验收条件是本项目建议，未做跨项目性能实测。
 
@@ -20,7 +20,7 @@ FAILURE_LOG_DISABLE=1 cargo test --locked --test operations failover_respects_ta
 
 [CLIProxyAPI 的公开配置](https://github.com/router-for-me/CLIProxyAPI/blob/main/config.example.yaml#L1416-L1433)将请求记录与错误归档分开。示例默认关闭请求记录，关闭时错误文件仍默认最多保留 10 个，另有总容量开关。该项目使用 [MIT 许可](https://github.com/router-for-me/CLIProxyAPI/blob/main/LICENSE)。
 
-本项目的[失败日志写入器](../src/failure_log.rs)可保存上游错误节选。`FAILURE_LOG_MAX_BYTES` 只约束当前文件，轮转后仍需[外部清理归档](README.zh-CN.md)。新版已默认省略错误原文、详情和请求摘要，只有显式设置 `FAILURE_LOG_INCLUDE_DETAILS=1` 才记录。仍建议增加归档保留数量或总容量限制。
+本项目的[失败日志写入器](../src/failure_log.rs)默认省略错误原文、详情和请求摘要，只有显式设置 `FAILURE_LOG_INCLUDE_DETAILS=1` 才记录。设置 `FAILURE_LOG_MAX_BYTES` 开启轮转，可用 `FAILURE_LOG_MAX_ARCHIVES` 限制[归档份数](reference.md#日志与可观测性)。
 
 **验收** · 模拟上游把唯一测试字符串回显到错误正文，默认日志和面板均不得出现该字符串。按示例连续触发轮转，执行清理后归档数量不超过配置值，当前文件仍可写。
 
@@ -28,7 +28,7 @@ FAILURE_LOG_DISABLE=1 cargo test --locked --test operations failover_respects_ta
 
 [CLIProxyAPI 的流式配置](https://github.com/router-for-me/CLIProxyAPI/blob/main/config.example.yaml#L305-L308)把重试限制在发出首字节之前，默认关闭。本项目已在[交付响应后禁止重放](design.md#截止时间重试与响应提交)，应保留这条约束。
 
-[面板](../src/dashboard/index.html)按 2xx 计算成功率，[响应体计时器](../src/proxy/lifecycle.rs)在正常 EOF 时记为 `complete`，[流解析器](../src/proxy.rs)跳过 `[DONE]`。因此上游先发正文，再发 `error` 事件并正常关闭连接时，这两项指标仍可能都显示成功。
+[面板](../src/dashboard/index.html)按 2xx 计算 HTTP 成功率。[响应体计时器](../src/proxy/lifecycle.rs)在正常 EOF 时记为 `complete`。[流解析器](../src/proxy.rs)单独识别错误与结束标记，通过 `proxy_sse_outcomes_total` 报告流式结果。
 
 **验收** · 扩展[现有 SSE 不重放测试](../tests/operations.rs)，分别模拟正常终止、流内错误后正常关闭、缺少结束标记。单独标记三种结果，缺少标记时显示“结束未确认”。每例只调用一次上游，原始字节保持不变。保留现有超时、取消和读错统计。
 
@@ -36,7 +36,7 @@ FAILURE_LOG_DISABLE=1 cargo test --locked --test operations failover_respects_ta
 
 [LiteLLM 的路由文档](https://docs.litellm.ai/docs/proxy/reliability)区分普通故障和上下文超限，后者可优先使用专门的有序备用列表。`context_window_fallbacks` 位于[公开 Router](https://github.com/BerriAI/litellm/blob/main/litellm/router.py)，[许可证](https://github.com/BerriAI/litellm/blob/main/LICENSE)另列企业目录。
 
-本项目的[调度器](../src/proxy/dispatch.rs)已跳过超出提示上限的目标，但携带工具或图片的请求仍可发往不支持该输入的备用模型。建议允许按目标显式声明能力，跳过明确不兼容的目标，未声明时保留现状。继续执行原有 413 限制及共享重试预算。
+本项目的[调度器](../src/proxy/dispatch.rs)会跳过超出提示上限的目标。现在也能按目标[声明能力](reference.md#按请求筛选备用模型)，跳过明确不兼容的目标，未声明时保留现状。继续执行原有 413 限制及共享重试预算。
 
 **验收** · 主模型返回 503，第一备用模型明确不支持工具，第二备用支持。在仅剩一次尝试时直接调用第二备用，验证工具定义未被删改。若无兼容备用则保留主模型错误。普通 400、429 仍不切换。
 

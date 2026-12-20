@@ -104,11 +104,13 @@ curl -i http://127.0.0.1:18888/v1/chat/completions \
 "z-ai/glm-5.3-flash" = ["qwen/qwen4-35b-a3b"]
 ```
 
-别名、主备列表、密钥清单、并发和超时等设置支持热加载，通常 1～2 秒生效。无效变更保留旧版本。监听地址、鉴权和上游地址变更需要重启。只要还有重试预算，代理就可以切换模型，切换可能产生额外用量。详见[触发条件与超时](docs/reference.md#模型故障转移与热加载)。
+如果某个备用模型只适合文本，可以在 [`model_capabilities`](docs/reference.md#模型故障转移与热加载) 中为它设置 `tools = false` 和 `images = false`。携带对应输入的请求会跳过该目标，不消耗重试次数。未声明的能力仍会尝试。
+
+别名、主备列表、能力声明、密钥清单、并发和超时等设置支持热加载，通常 1～2 秒生效。无效变更保留旧版本。监听地址、鉴权和上游地址变更需要重启。满足切换条件、有兼容目标且还有重试预算时，代理可以切换模型，切换可能产生额外用量。详见[触发条件与超时](docs/reference.md#模型故障转移与热加载)。
 
 ## 监控与诊断
 
-打开 [本机面板](http://127.0.0.1:8888/dashboard) 查看最近 10 分钟的请求趋势、可用密钥、切换次数和热加载版本。下图为模拟流量，数据不代表 NVIDIA 性能。[查看手机布局](docs/images/mobile.png)
+打开 [本机面板](http://127.0.0.1:8888/dashboard) 查看最近 10 分钟的请求趋势、可用密钥、切换次数和热加载版本。HTTP 成功率按 2xx 计算。排查回答截断时，单独查看「流式回答」里的上游错误、结束未确认和传输中断。下图为模拟流量，数据不代表 NVIDIA 性能。[查看手机布局](docs/images/mobile.png)
 
 ![监控面板展示请求趋势、密钥池与主备模型路由](docs/images/dashboard.png)
 
@@ -125,5 +127,5 @@ curl -i http://127.0.0.1:18888/v1/chat/completions \
 ## 进一步了解
 
 - [配置字段、管理接口与指标](docs/reference.md) · [配置示例](config.toml.example)
-- [脚本与常见故障](docs/README.zh-CN.md) · [架构与设计评估](docs/review.md) · [同类项目对照](docs/comparison.md)
+- [脚本与常见故障](docs/README.zh-CN.md) · [架构与设计评估](docs/review.md) · [同类项目对照](docs/comparison.md) · [NVIDIA 兼容性路线图](docs/nvidia-roadmap.md)
 - [报告问题](https://github.com/JohnPengC/nvidia-key-proxy/issues) · [参与贡献](CONTRIBUTING.md) · [MIT License](LICENSE)

@@ -402,3 +402,44 @@ fn public_listeners_require_auth_or_an_explicit_opt_in() {
     c.auth = toml::from_str("enabled=true\nbearer_token='secret-local'").unwrap();
     assert!(c.validate().is_ok());
 }
+
+#[tokio::test]
+async fn shrink_counts_live_streams_across_reloads() {
+    let (state, first) = stalled_stream("resize").await;
+    let client = reqwest::Client::new();
+    let url = first.url().clone();
+    let stream = || {
+        client
+            .post(url.clone())
+            .json(&json!({"model":"resize","stream":true}))
+            .send()
+    };
+    let mut second = stream().await.unwrap();
+    assert!(second.chunk().await.unwrap().is_some());
+    let mut c = state.config.clone();
+    c.concurrency_limit_per_model.insert("resize".into(), 1);
+    state.reload(c.clone()).await.unwrap();
+    let wait_for = |n: u64| {
+        let pool = state.key_pool.clone();
+        tokio::time::timeout(Duration::from_secs(1), async move {
+            while pool.snapshot().await[0]["in_flight"] != n {
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    assert_eq!(stream().await.unwrap().status(), 503);
+    drop(first);
+    wait_for(1).await.unwrap();
+    assert_eq!(stream().await.unwrap().status(), 503);
+    drop(second);
+    wait_for(0).await.unwrap();
+    let third = stream().await.unwrap();
+    assert_eq!(third.status(), 200);
+    c.concurrency_limit_per_model.clear();
+    state.reload(c.clone()).await.unwrap();
+    let fourth = stream().await.unwrap();
+    assert_eq!(fourth.status(), 200);
+    c.concurrency_limit_per_model.insert("resize".into(), 2);
+    state.reload(c).await.unwrap();
+    assert_eq!(stream().await.unwrap().status(), 503);
+}

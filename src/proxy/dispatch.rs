@@ -3,6 +3,58 @@ use super::*;
 
 pub(super) struct ModelUnavailable;
 
+#[derive(Default)]
+struct Requirements {
+    tools: bool,
+    images: bool,
+    audio: bool,
+    structured_output: bool,
+    streaming: bool,
+}
+
+impl Requirements {
+    fn from_body(body: &serde_json::Value) -> Self {
+        let nonempty = |v: &serde_json::Value| v.as_array().is_some_and(|a| !a.is_empty());
+        let mut needs = Self {
+            tools: nonempty(&body["tools"])
+                || nonempty(&body["functions"])
+                || !body["tool_choice"].is_null()
+                || !body["function_call"].is_null(),
+            streaming: body["stream"] == true,
+            structured_output: matches!(
+                body["response_format"]["type"].as_str(),
+                Some("json_object" | "json_schema")
+            ),
+            audio: body["modalities"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == "audio")),
+            ..Default::default()
+        };
+        for msg in body["messages"].as_array().into_iter().flatten() {
+            needs.tools |= matches!(msg["role"].as_str(), Some("tool" | "function"))
+                || nonempty(&msg["tool_calls"])
+                || !msg["function_call"].is_null();
+            needs.audio |= !msg["audio"].is_null();
+            for part in msg["content"].as_array().into_iter().flatten() {
+                match part["type"].as_str() {
+                    Some("image_url" | "input_image" | "image") => needs.images = true,
+                    Some("input_audio" | "audio_url" | "audio") => needs.audio = true,
+                    _ => {}
+                }
+            }
+        }
+        needs
+    }
+
+    fn supported_by(&self, caps: &crate::ModelCapabilities) -> bool {
+        !(self.tools && caps.tools == Some(false)
+            || self.images && caps.images == Some(false)
+            || self.audio && caps.audio == Some(false)
+            || self.structured_output && caps.structured_output == Some(false)
+            || self.streaming && caps.streaming == Some(false))
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Request<'a> {
     pub method: &'a warp::http::Method,
@@ -14,7 +66,8 @@ pub(super) struct Request<'a> {
     pub summary: String,
     pub has_backup: bool,
     pub id: &'a str,
-    pub json: bool,
+    pub json: Option<&'a serde_json::Value>,
+    pub retry_capacity_on_same_model: bool,
     pub start: std::time::Instant,
 }
 
@@ -105,28 +158,40 @@ impl Proxy {
             })
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let mut previous = None;
+        // 先验证候选，避免为不可用的备用目标缩短主模型等待时间或消耗重试预算。
+        let mut targets = vec![original.model];
+        if !backups.is_empty() {
+            if let Some(body) = original.json.filter(|v| v.is_object()) {
+                let needs = Requirements::from_body(body);
+                let mut estimate = None;
+                for model in backups {
+                    if self
+                        .model_capabilities
+                        .get(model)
+                        .is_some_and(|caps| !needs.supported_by(caps))
+                    {
+                        continue;
+                    }
+                    let limit = self.effective_request_max_prompt_tokens(None, model);
+                    if limit > 0
+                        && estimate
+                            .get_or_insert_with(|| estimate_json_prompt(body, &self.est_costs))
+                            .is_some_and(|n| n >= limit)
+                    {
+                        continue;
+                    }
+                    targets.push(model);
+                }
+            }
+        }
         let mut switches = 0u32;
-        for (i, model) in std::iter::once(original.model)
-            .chain(backups.iter().map(String::as_str))
-            .enumerate()
-        {
+        for (i, &model) in targets.iter().enumerate() {
             let mut req = original.clone();
-            req.has_backup = i < backups.len();
+            req.has_backup = i + 1 < targets.len();
+            // 明确配置的备用全部不兼容时直接交付主模型的容量错误。
+            req.retry_capacity_on_same_model = !req.has_backup && (i > 0 || backups.is_empty());
             if i > 0 {
-                let limit = self.effective_request_max_prompt_tokens(None, model);
-                if limit > 0
-                    && estimate_prompt_tokens(&req.body, &self.est_costs)
-                        .is_some_and(|n| n >= limit)
-                {
-                    continue;
-                }
-                let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-                    break;
-                };
-                if !body.is_object() {
-                    break;
-                }
+                let mut body = original.json.expect("validated fallback body").clone();
                 body["model"] = model.into();
                 if let Some(&cap) = self.empty_shell_pre_clamp_max_tokens.get(model) {
                     if body["max_tokens"].as_u64().is_some_and(|n| n > cap) {
@@ -161,9 +226,8 @@ impl Proxy {
             {
                 return Ok(resp);
             }
-            previous = Some(resp);
         }
-        Ok(previous.expect("only incompatible backup targets can be skipped"))
+        unreachable!("the final target always returns a response")
     }
 
     async fn acquire_key(&self, model: &str, tried: &mut Vec<u64>) -> Option<InFlightGuard> {
@@ -213,15 +277,19 @@ impl Proxy {
             gone.extensions_mut().insert(ModelUnavailable);
             return Ok(gone);
         }
-        let slot = if let Some(slots) = self.slots.get(req.model) {
+        let slot = {
             let wait = Duration::from_millis(self.concurrency_queue_timeout_ms);
             let queued = std::time::Instant::now();
-            let result = tokio::time::timeout(wait, slots.clone().acquire_owned()).await;
+            let result = tokio::time::timeout(
+                wait,
+                ConcurrencyGuard::acquire(&self.slots, req.model, label),
+            )
+            .await;
             crate::metrics::observe_queue(label, queued.elapsed().as_secs_f64());
             match result {
-                Ok(Ok(permit)) => {
+                Ok(permit) => {
                     self.metrics.inc_concurrency_acquire_total(label, "ok");
-                    Some(ConcurrencyGuard::new(permit, label))
+                    permit
                 }
                 _ => {
                     self.metrics.inc_concurrency_acquire_total(label, "timeout");
@@ -234,8 +302,6 @@ impl Proxy {
                     ));
                 }
             }
-        } else {
-            None
         };
         let mut tried = Vec::new();
         let mut shells = 0;
@@ -428,5 +494,44 @@ impl Proxy {
             req.id,
             None,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn fallback_capabilities_are_selective_and_default_to_allowed() {
+        for (field, body) in [
+            (
+                "tools",
+                json!({"messages":[{"role":"tool","content":"result"}]}),
+            ),
+            (
+                "tools",
+                json!({"messages":[{"role":"assistant","tool_calls":[{}]}]}),
+            ),
+            (
+                "images",
+                json!({"messages":[{"content":[{"type":"image_url"}]}]}),
+            ),
+            (
+                "audio",
+                json!({"messages":[{"content":[{"type":"input_audio"}]}]}),
+            ),
+            ("streaming", json!({"stream":true})),
+            (
+                "structured_output",
+                json!({"response_format":{"type":"json_schema"}}),
+            ),
+        ] {
+            let needs = Requirements::from_body(&body);
+            let caps = toml::from_str(&format!("{field}=false")).unwrap();
+            assert!(!needs.supported_by(&caps), "{field}");
+            assert!(needs.supported_by(&Default::default()));
+            assert!(Requirements::from_body(&json!({"messages":[]})).supported_by(&caps));
+        }
+        assert!(toml::from_str::<crate::ModelCapabilities>("tool=false").is_err());
     }
 }

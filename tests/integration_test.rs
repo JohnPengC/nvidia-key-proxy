@@ -42,6 +42,7 @@ fn test_config() -> Config {
         retry: RetryConfig::default(),
         model_aliases: std::collections::HashMap::new(),
         model_fallbacks: Default::default(),
+        model_capabilities: Default::default(),
         model_fallback_timeout_seconds: 0,
         allow_local_base_url: false,
         auth: AuthConfig::default(),

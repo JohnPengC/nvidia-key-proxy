@@ -62,7 +62,9 @@ Set the SDK base URL to `http://127.0.0.1:8888/v1`, model to `my-chat`, and key 
 
 - Open the [dashboard](http://127.0.0.1:8888/dashboard) or scrape `/metrics`. Dashboard data requires the admin token when configured, then the front-door token when enabled. Without either, access is restricted to a loopback listener and local connections.
 - To enable failover, uncomment `[model_fallbacks]` and its example in the configuration. Use actual upstream IDs. Confirm that every candidate supports your tools, inputs and context length. Retries and model switches share a single budget. The proxy does not replay streams after delivery starts.
-- Save changes to aliases, keys, fallbacks, limits and timeouts to reload them within roughly two seconds. Invalid updates retain the last accepted configuration. Restart after changing authentication, listener or upstream address.
+- Add a table such as `[model_capabilities."vendor/model"]` for a backup. Set any of `tools`, `images`, `audio`, `structured_output` or `streaming` to `false` to skip it for matching requests. Unset fields allow the attempt. This filter leaves the primary unchanged.
+- HTTP 2xx and SSE outcomes are counted separately. Check `proxy_sse_outcomes_total` for completion markers, upstream errors, unconfirmed endings and interruptions. Reducing a concurrency cap counts streams already in progress. Explicit upstream cooldowns can exceed `cooldown.max_seconds`.
+- Save changes to aliases, keys, fallbacks, capability declarations, limits and timeouts to reload them within roughly two seconds. Invalid updates retain the last accepted configuration. Restart after changing authentication, listener or upstream address.
 - Keep credentials and logs out of Git. Enable authentication and provide TLS before sharing the service. Key state is local to one process. Separate instances cannot coordinate an account-wide budget.
 
 ![Dashboard with simulated traffic](docs/images/dashboard.png)

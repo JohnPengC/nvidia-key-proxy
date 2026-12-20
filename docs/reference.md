@@ -17,11 +17,41 @@ model_fallback_timeout_seconds = 180
 - 模型退役、明确降级、模型熔断、上游 502 或 504，以及启用重试的 500 或 503 可触发切换。有效的限流等待信号、401、403、404、429 和普通参数错误不会触发模型切换。已向客户端交付的流不会重放。
 - `model_fallback_timeout_seconds` 默认 0，表示只使用原有请求时限。正值只在还有备用目标和重试预算时限制等待响应头的时间。所有推理尝试仍共享 `retry.max_retries` 和总时限。代理超时后上游仍可能继续计算，备用调用可能增加额度消耗。
 - 拥有备用列表的请求可通过 `X-Proxy-Model` 和 `X-Proxy-Failover` 查看最终模型及切换次数。超过备用模型输入上限会跳过该目标。不同模型的回答、工具支持和上下文容量可能不同。
-- 保存配置文件后，服务每秒读取一次，连续两次内容相同才应用。支持密钥、别名、备用列表、请求超时、重试、模型并发上限和提示限制等。鉴权、监听、上游地址等变更需要重启。发生解析错误或含需重启的变更时，整次更新都不应用。详见[热加载范围](README.zh-CN.md#热加载范围)。
+- 保存配置文件后，服务每秒读取一次，连续两次内容相同才应用。支持密钥、别名、备用列表、能力声明、请求超时、重试、模型并发上限和提示限制等。鉴权、监听、上游地址等变更需要重启。发生解析错误或含需重启的变更时，整次更新都不应用。详见[热加载范围](README.zh-CN.md#热加载范围)。
+
+### 按请求筛选备用模型
+
+例如在本地验证后，发现一个候选只能处理文本，可以这样配置。下例的 ID 都是占位符，使用前请换成实际目标。与上一段的 `[model_fallbacks]` 表合并使用，避免重复声明表头。
+
+```toml
+[model_fallbacks]
+"vendor/primary" = ["vendor/text-only", "vendor/agent"]
+
+[model_capabilities."vendor/text-only"]
+tools = false
+images = false
+audio = false
+structured_output = false
+streaming = true
+```
+
+能力声明按最终上游 ID 匹配，只筛选备用目标。设为 `false` 时跳过需要该能力的请求，`true` 或省略时允许尝试。代理不会根据目录自动推断能力，也不会删除工具或媒体来强行切换。
+
+| 字段 | 触发筛选的请求 |
+|---|---|
+| `tools` | 非空工具或函数列表、指定调用选择、历史工具调用或工具结果 |
+| `images` | 消息含 `image_url`、`input_image` 或 `image` 块 |
+| `audio` | 音频块、消息的 `audio` 字段或 `modalities` 请求音频 |
+| `structured_output` | `response_format.type` 为 `json_object` 或 `json_schema` |
+| `streaming` | `stream = true` |
+
+上述配置下，带工具的请求在主模型返回可切换的 503 后，直接尝试 `vendor/agent`。被跳过的目标不消耗令牌或重试预算。没有合适目标时，不启用备用响应头时限，保留主模型的容量错误。调低并发上限时，现有请求继续运行并占用名额，只有在途数低于新上限时才允许新的请求进入。
 
 ## 监控面板
 
 启动代理后访问 [http://127.0.0.1:8888/dashboard](http://127.0.0.1:8888/dashboard)。内置页面无需额外服务，每 5 秒刷新，支持暂停和查看最近 1、5 或 10 分钟。指标包括请求量、成功率、平均响应耗时、模型切换、密钥状态和配置版本。图表保存在进程内存中，重启后清空。
+
+HTTP 成功率按收到的响应状态计算。面板的「流式回答」对应 `/dashboard/api` 的 `stats.sse`，每条 2xx SSE 流结束或释放时计一次。收到 `data: [DONE]` 为 `completed`，包括仅有工具调用的流。流内非空 `error`、`type: error` 或 `event: error` 优先记为 `upstream_error`。缺少标记且自然结束为 `unconfirmed`，未收到标记就取消、超时或读错为 `interrupted`。结束标记只确认协议结束，无法证明答案正确或工具参数有效。
 
 监控数据接口优先使用 `auth.admin_token`，没有管理令牌且开启前置鉴权时使用 `auth.bearer_token`。两者均未配置时，仅回环监听且从本机回环地址访问才可读取数据。页面不把令牌写入浏览器存储。
 
@@ -72,6 +102,7 @@ model_fallback_timeout_seconds = 180
 | `auth` | 前置 + 管理 API 鉴权配置（见下） | 关闭 |
 | `network_breaker_threshold` | 跨密钥网络异常熔断阈值 | `5` |
 | `network_breaker_window_secs` | 网络熔断窗口秒数 | `30` |
+| `model_capabilities` | 按真实 ID 声明备用目标能力，支持热加载 | `{}` |
 | `model_fallbacks` | 上游主模型 ID 到备用列表 | `{}` |
 | `model_fallback_timeout_seconds` | 有备用和剩余重试预算时等待响应头的秒数 | `0` |
 | `model_aliases` | 客户端可见模型名 → NVIDIA 适用模型 id 的映射 | 空 |
@@ -89,7 +120,7 @@ model_fallback_timeout_seconds = 180
 | 字段 | 说明 |
 |---|---|
 | `base_seconds` | 基础冷却时长，默认 60 秒 |
-| `max_seconds` | 单次冷却上限，默认 600 秒，也会截断更长的 Retry-After |
+| `max_seconds` | 本地冷却上限及禁用时长，默认 600 秒。401、403、429 和 5xx 明确给出的更长 Retry-After 优先，超出本地时钟表示范围时告警并隔离 100 年 |
 | `scan_interval_seconds` | `cool_down_task` 扫描"冷却是否到期"的独立周期（0 = 回退到 `health_check.interval_seconds`） |
 
 ### `[health_check]`
@@ -141,7 +172,7 @@ model_fallback_timeout_seconds = 180
 
 ## 指标
 
-`observability.enable_metrics` 为 `true` 时，Prometheus 指标暴露在 `observability.metrics_path`（默认 `/metrics`）。
+`observability.enable_metrics` 为 `true` 时，Prometheus 指标暴露在 `observability.metrics_path`（默认 `/metrics`）。代理最多为 256 个符合配置白名单且不超过 64 字节的模型保留独立标签，按首次使用分配。其余合并到 `_unknown`。热加载共用这一预算，重启后重置。
 
 | 指标 | 说明 |
 |---|---|
@@ -152,6 +183,7 @@ model_fallback_timeout_seconds = 180
 | `proxy_queue_seconds{model}` | 等待并发槽位的耗时 |
 | `proxy_headers_seconds{model}` | 上游响应头延迟 |
 | `proxy_first_text_seconds{model}` | SSE 首个可见正文延迟，忽略推理片段 |
+| `proxy_sse_outcomes_total{outcome}` | 流式回答结束状态，分类见[监控面板](#监控面板) |
 | `proxy_body_duration_seconds{outcome}` | 请求开始至响应体结束，区分完成、读错、空闲超时和取消 |
 | `proxy_model_failovers_total` | 转入备用模型次数 |
 | `proxy_config_reloads_total{outcome}` | 生效、无效、文件不可读或需重启的配置事件 |
@@ -181,10 +213,11 @@ model_fallback_timeout_seconds = 180
 |---|---|
 | `FAILURE_LOG_INCLUDE_DETAILS` | 仅值为 `1` 时写入诊断详情、上游错误节选和请求摘要，可能包括账号信息和上游回显 |
 | `FAILURE_LOG_PATH` | 文件路径，默认 `./failure.log` |
-| `FAILURE_LOG_MAX_BYTES` | 达到该大小则轮转（rollover 到 `failure.log.<unix-secs>`）；`0` / 不设 = 无限 append |
+| `FAILURE_LOG_MAX_BYTES` | 下一行将超过设定字节数时轮转，单条记录不拆分。默认 0，关闭轮转 |
+| `FAILURE_LOG_MAX_ARCHIVES` | 每次轮转后最多保留的归档份数，默认 0，不自动清理 |
 | `FAILURE_LOG_DISABLE` | 设了就完全跳过写入（CI / 测试用） |
 
-归档文件代理不清理、不压缩；需要保留期限时配合外部 `logrotate`（如 `copytruncate` + `rotate N` + compress）。
+例如同时设置 `FAILURE_LOG_MAX_BYTES=10485760` 和 `FAILURE_LOG_MAX_ARCHIVES=5`，正常轮转时保留一个当前文件和最近五份归档。清理范围仅限同目录下以日志文件名加 `.archive-` 和 20 位数字命名的普通文件。旧版秒级归档和其他文件需自行管理。每个进程应使用独立的日志路径。
 
 ## API 端点
 

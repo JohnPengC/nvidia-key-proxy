@@ -83,7 +83,8 @@ def verify(port, upstream, only_limit):
     if status != 200 or b"data: [DONE]" not in raw or upstream.calls[2:] != ["demo/backup"]:
         raise RuntimeError("SSE or retirement cache check failed")
     status, _, raw = request(port, "/dashboard/api")
-    if status != 200 or json.loads(raw)["stats"]["failovers"] != 2:
+    stats = json.loads(raw)["stats"] if status == 200 else {}
+    if stats.get("failovers") != 2 or stats.get("sse", {}).get("completed") != 1:
         raise RuntimeError("Unexpected monitoring data")
     print("PASS  SSE [DONE] · cached retirement · dashboard")
 

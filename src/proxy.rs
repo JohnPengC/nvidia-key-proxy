@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use std::time::Duration;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Mutex;
 
 use tracing::{debug, warn};
 use warp::{self, Rejection};
@@ -59,7 +59,7 @@ fn parse_retry_after(s: &str) -> Option<u64> {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(s) {
         let now = chrono::Utc::now();
         if let Ok(dur) = dt.signed_duration_since(now).to_std() {
-            return Some(dur.as_secs().max(1));
+            return Some((dur.as_secs_f64().ceil() as u64).max(1));
         }
         return None;
     }
@@ -172,6 +172,7 @@ pub struct Proxy {
     /// 的名称原样转发。
     model_aliases: std::collections::HashMap<String, String>,
     model_fallbacks: HashMap<String, Vec<String>>,
+    model_capabilities: HashMap<String, crate::ModelCapabilities>,
     model_fallback_timeout_seconds: u64,
     /// 冻结的白名单：允许作为 Prometheus 标签出现、而不被塌缩为 `"_unknown"`
     /// 的模型名。在构造时由 `model_aliases` 的 keys+values、
@@ -243,9 +244,9 @@ pub struct Proxy {
     /// 校验用 max_tokens 上限。请求中 max_tokens 大于此值时该字段被丢弃。
     max_tokens_max: u64,
     /// 每模型最大并发上游请求数。
-    slots: Arc<HashMap<String, Arc<Semaphore>>>,
+    slots: Arc<std::sync::Mutex<lifecycle::ModelSlots>>,
     retired: Arc<Mutex<HashMap<String, std::time::Instant>>>,
-    /// 等待一个并发信号量槽的最长时间（毫秒）。
+    /// 等待一个并发槽的最长时间（毫秒）。
     concurrency_queue_timeout_ms: u64,
     /// 重试抖动（毫秒）。加到指数退避之上。
     retry_jitter_ms: u64,
@@ -1192,6 +1193,30 @@ where
     }
 }
 
+/// HTTP 成功、传输结束和模型结束是三件事。仅在 SSE 流销毁时记一次。
+#[derive(Debug, PartialEq, Eq)]
+enum SseOutcome {
+    Interrupted,
+    Unconfirmed,
+    Completed,
+    UpstreamError,
+}
+
+impl<S> Drop for UsageTap<S> {
+    fn drop(&mut self) {
+        if let Some(outcome) = &self.sse {
+            crate::metrics::sse_outcomes()
+                .with_label_values(&[match outcome {
+                    SseOutcome::Interrupted => "interrupted",
+                    SseOutcome::Unconfirmed => "unconfirmed",
+                    SseOutcome::Completed => "completed",
+                    SseOutcome::UpstreamError => "upstream_error",
+                }])
+                .inc();
+        }
+    }
+}
+
 /// 一个流包装器，扫描每个转发的 chunk 中的 `usage`（处理 SSE `data:` 行
 /// 和裸 JSON，带一个 carry 缓冲以应对跨 chunk 拆分的行），并在上游流结束后把
 /// 最近一次 usage 记到 Prometheus 计数器。正是它使
@@ -1225,6 +1250,7 @@ struct UsageTap<S> {
     /// 一次 feed。这仅用于 metric / 诊断恢复——`poll_next` 仍把原始 chunk 逐字
     /// 转发给客户端，故客户端字节从不被影响。
     feed_buf: Vec<u8>,
+    sse: Option<SseOutcome>,
     first_text: Option<(std::time::Instant, String)>,
     usage: Option<Usage>,
     /// 本流上是否出现过带非空 `choices` 数组的已解析 JSON 对象？是则在流结束
@@ -1285,6 +1311,14 @@ where
     /// 要求 SSE 框架。
     fn classify_json_line(&mut self, line: &str) {
         let line = line.trim_end_matches(['\r', '\n']);
+        if self.sse.is_some()
+            && line
+                .strip_prefix("event:")
+                .is_some_and(|v| v.trim() == "error")
+        {
+            self.sse = Some(SseOutcome::UpstreamError);
+            return;
+        }
         let json_str = match line.strip_prefix("data:") {
             Some(rest) => rest.trim_start(),
             None => line.trim(),
@@ -1292,13 +1326,18 @@ where
         if json_str.is_empty() {
             return;
         }
-        // `[DONE]` 这类 SSE 终止符不是 JSON；安静跳过。
-        if json_str == "[DONE]" {
+        if json_str.trim_end() == "[DONE]" {
+            if line.starts_with("data:") && matches!(self.sse, Some(SseOutcome::Interrupted)) {
+                self.sse = Some(SseOutcome::Completed);
+            }
             return;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) else {
             return;
         };
+        if self.sse.is_some() && (!v["error"].is_null() || v["type"] == "error") {
+            self.sse = Some(SseOutcome::UpstreamError);
+        }
         if self.first_text.is_some()
             && v["choices"].as_array().is_some_and(|choices| {
                 choices.iter().any(|ch| {
@@ -1368,6 +1407,9 @@ where
                 // 尾换行的 JSON 对象；不 flush 它会一直留在 `carry` 未读，使
                 // 空 choices 诊断误报。
                 me.flush_trailing();
+                if matches!(me.sse, Some(SseOutcome::Interrupted)) {
+                    me.sse = Some(SseOutcome::Unconfirmed);
+                }
                 if let Some(u) = me.usage.take() {
                     me.metrics.record_usage(u.prompt, u.completion, u.total);
                 }
@@ -1439,19 +1481,16 @@ fn apply_forwarded_response_headers(
 }
 
 impl Proxy {
-    pub(crate) fn reconfigured(&self, old: &crate::Config, next: &crate::Config) -> Self {
-        let mut proxy = Self::new(next, self.key_pool.clone(), self.metrics.clone());
-        proxy.client = self.client.clone();
+    pub(crate) fn reconfigured(&self, next: &crate::Config) -> Self {
+        let mut proxy = Self::with_resources(
+            next,
+            self.key_pool.clone(),
+            self.metrics.clone(),
+            self.client.clone(),
+            self.slots.clone(),
+        );
         proxy.retired = self.retired.clone();
         proxy.network_breaker = self.network_breaker.clone();
-        let old_limits = old.model_limits().expect("valid running config");
-        for (model, target) in Arc::make_mut(&mut proxy.slots) {
-            if old_limits.get(model).copied() == Some(target.available_permits() as u32) {
-                if let Some(current) = self.slots.get(model) {
-                    *target = current.clone();
-                }
-            }
-        }
         proxy
     }
 
@@ -1470,6 +1509,16 @@ impl Proxy {
             .connect_timeout(Duration::from_secs(config.upstream_connect_timeout_secs))
             .build()
             .expect("构建 reqwest 客户端失败");
+        Self::with_resources(config, key_pool, metrics, client, Default::default())
+    }
+
+    fn with_resources(
+        config: &crate::Config,
+        key_pool: Arc<KeyPool>,
+        metrics: Arc<Metrics>,
+        client: reqwest::Client,
+        slots: Arc<std::sync::Mutex<lifecycle::ModelSlots>>,
+    ) -> Self {
         let known_models = config
             .model_aliases
             .keys()
@@ -1481,20 +1530,17 @@ impl Proxy {
             .chain(config.concurrency_limit_per_model.keys())
             .cloned()
             .collect();
-        let slots = config
-            .model_limits()
-            .expect("validated model limits")
-            .into_iter()
-            .filter(|(_, n)| *n > 0)
-            .map(|(name, n)| (name, Arc::new(Semaphore::new(n as usize))))
-            .collect();
+        slots
+            .lock()
+            .unwrap()
+            .resize(config.model_limits().expect("validated model limits"));
         Self {
             base_url: config.base_url.trim_end_matches('/').to_string(),
             key_pool,
             metrics,
             client,
             known_models,
-            slots: Arc::new(slots),
+            slots,
             retired: Default::default(),
             models_cache: Default::default(),
             request_timeout_secs: config.request_timeout_seconds,
@@ -1503,6 +1549,7 @@ impl Proxy {
             token_wait_ms: config.rate_limiter.token_wait_ms,
             model_aliases: config.model_aliases.clone(),
             model_fallbacks: config.model_fallbacks.clone(),
+            model_capabilities: config.model_capabilities.clone(),
             model_fallback_timeout_seconds: config.model_fallback_timeout_seconds,
             est_costs: EstPromptCosts {
                 image_cost: config.est_image_token_cost,
@@ -1573,6 +1620,7 @@ impl Proxy {
         if !model.is_empty()
             && model.len() <= METRICS_MODEL_MAX_LEN
             && self.known_models.contains(model)
+            && crate::metrics::admit_model_label(model)
         {
             model
         } else {
@@ -2211,7 +2259,8 @@ impl Proxy {
             summary: body_summary,
             has_backup: false,
             id: &client_req_id,
-            json: body_value.is_some(),
+            json: body_value.as_ref(),
+            retry_capacity_on_same_model: true,
             start,
         })
         .await
@@ -2248,7 +2297,7 @@ impl Proxy {
             req.model,
             req.summary.as_str(),
             req.id,
-            req.json,
+            req.json.is_some(),
         );
         let key_str = key_handle.key().await;
         // 稳定句柄身份（与重试排除集合一致）；此前误取了引用参数的栈地址，
@@ -2317,7 +2366,10 @@ impl Proxy {
             "上游响应"
         );
 
-        let is_sse = content_type.contains("text/event-stream");
+        let is_sse = content_type
+            .split(';')
+            .next()
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"));
 
         // 在消费 body 前克隆 headers
         let resp_headers: Vec<(String, Vec<u8>)> = resp
@@ -2387,153 +2439,52 @@ impl Proxy {
                 retired.insert(model.to_owned(), std::time::Instant::now());
             }
         }
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            // 401 是我们唯一重试的状态：它是最清晰的"该特定 key 被拒"信号。
-            if let Some(ra) = retry_after {
-                warn!(
-                    key = %mask_key(&key_str),
-                    retry_after = ra,
-                    "上游 401 带 Retry-After；冷却 key，不重试"
-                );
-                self.key_pool.mark_bad(&key_str, Some(ra)).await;
-
-                // 继续下去：直接交付此响应。
-            } else {
-                // 记录失败（同时把该 key 权重减半，使下一次获取不太会再选它）。
-                self.key_pool
-                    .mark_failure(&key_str, self.retry_config.auth_fail_threshold)
-                    .await;
-                if !is_last_attempt {
-                    return Ok(AttemptResponse::Retry);
-                }
-                warn!(
-                    key = %mask_key(&key_str),
-                    attempt_limit = self.retry_config.max_retries,
-                    "重试预算耗尽；透传 401"
-                );
-
-                // 继续下去：直接交付此响应。
-            }
-        } else if status == reqwest::StatusCode::INTERNAL_SERVER_ERROR {
-            // 来自 NVIDIA/GLM 类模型的 500（`{"message":"Failed to generate
-            // completions",...}`）是一个瞬态 per-request worker 失败——failure.log 中
-            // 见于 z-ai/glm-5.2、同一 prompt 数秒后在另一个 key 上成功。当剩余预算、且
-            // retry_on_500 启用时，在另一个 key 上重试（镜像 503 路径）。此处不尊重
-            // Retry-After，因为 NVIDIA 的 500 不带它；把 key 标为降权而非 bad。
-            if !is_last_attempt && self.retry_on_500 && !req.has_backup && retry_after.is_none() {
-                // 瞬态 per-request worker 失败：刻意**不**走 `mark_failure`（那条
-                // 路径累加 `fail_count` 并在 `auth_fail_threshold` 时把 key 置
-                // `Disabled`——一个偶发 GLM 5xx 连续 3 个 key 就会把本池好的 key
-                // 关进 600s 禁用，池自我收缩）。也**不**走 `mark_bad`（那是
-                // Cooling + ready_at 安全网，单 key 池里会让本次重试找不到任何
-                // active key → 502）。改用 `mark_transient_failure`：只把权重减
-                // 半让 multi-key 池优先换 key、单 key 池仍能续试、不动状态、不
-                // 累加禁用计数。`cool_down_task` 无需介入；下次成功 `mark_good`
-                // 把权重与健康指标复位。
-                self.key_pool.mark_transient_failure(&key_str).await;
-                warn!(
-                    client_req_id = %client_req_id,
-                    key = %mask_key(&key_str),
-                    status = %status,
-                    "上游 500（Failed to generate completions）；在另一个 key 上重试"
-                );
-
+        // 明确的等待时间优先于换钥、模型切换和本地退避策略。
+        if let Some(delay) = retry_after
+            .filter(|_| matches!(status.as_u16(), 401 | 403 | 429) || status.is_server_error())
+        {
+            warn!(key = %mask_key(&key_str), %status, retry_after = delay, "上游要求等待，冷却密钥");
+            self.key_pool.mark_bad(&key_str, Some(delay)).await;
+        } else if status == StatusCode::UNAUTHORIZED {
+            self.key_pool
+                .mark_failure(&key_str, self.retry_config.auth_fail_threshold)
+                .await;
+            if !is_last_attempt {
                 return Ok(AttemptResponse::Retry);
             }
-            warn!(
-                key = %mask_key(&key_str),
-                attempt_limit = self.retry_config.max_retries,
-                "500 重试预算耗尽或重试被禁用；透传"
-            );
-
-            // 继续下去：直接交付此响应。
-        } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS
-            || status == reqwest::StatusCode::FORBIDDEN
-            || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-        {
-            // 429、403 与 503 是确定性上游决策。
-            // 429/403：若带 Retry-After 则尊重之、否则原样外抛。
-            // 503（Worker local total request limit reached）：瞬态容量问题——若有
-            // 重试预算则换另一个 key。
-            // 仅 403 "Authorization failed" 是账户级封禁（立即冷却）。
-            let is_503 = status == reqwest::StatusCode::SERVICE_UNAVAILABLE;
-
-            if let Some(ra) = retry_after {
-                warn!(
-                    key = %mask_key(&key_str),
-                    status = %status,
-                    retry_after = ra,
-                    "上游 {} 带 Retry-After；冷却 key",
-                    status.as_u16()
-                );
-                self.key_pool.mark_bad(&key_str, Some(ra)).await;
-            } else if is_503 {
-                // 不带 Retry-After 的 503：瞬态容量耗尽。若有重试预算则换另一个 key。
-                if !is_last_attempt && self.retry_on_503 && !req.has_backup {
-                    // 重试前可选的健康探测
-                    if self.probe_before_503_retry {
-                        let probe_ok = self.probe_upstream_health().await;
-                        if !probe_ok {
-                            warn!(
-                                client_req_id = %client_req_id,
-                                "503 重试前上游健康探测失败；透传 503"
-                            );
-
-                            // 继续下去交付 503 响应
-                        } else {
-                            // 探测成功，继续重试。503 是瞬态容量耗尽，不是鉴权
-                            // 失败：用 `mark_transient_failure`（降权，不冷却、
-                            // 不累加禁用阈值）而非 `mark_failure` 或 `mark_bad`。
-                            // 理由见 500 路径同样的处理；`mark_bad` 会让单 key
-                            // 池本次重试找不到 active key → 502。
-                            self.key_pool.mark_transient_failure(&key_str).await;
-                            return Ok(AttemptResponse::Retry);
-                        }
-                    } else {
-                        // 同上：不累加 auth_fail 计数、不 Cooling，降权即可。
-                        self.key_pool.mark_transient_failure(&key_str).await;
-                        return Ok(AttemptResponse::Retry);
-                    }
-                }
-                warn!(
-                    key = %mask_key(&key_str),
-                    attempt_limit = self.retry_config.max_retries,
-                    "503 重试预算耗尽或重试被禁用；透传"
-                );
-
-                // 继续下去：直接交付此响应。
+            warn!(key = %mask_key(&key_str), "重试预算耗尽，透传 401");
+        } else if matches!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR | StatusCode::SERVICE_UNAVAILABLE
+        ) {
+            let retry_enabled = if status == StatusCode::SERVICE_UNAVAILABLE {
+                self.retry_on_503
             } else {
-                // 不带 Retry-After 的 429/403
-                let body_str = std::str::from_utf8(&body_bytes).unwrap_or("");
-                let is_auth_ban = status == reqwest::StatusCode::FORBIDDEN
-                    && body_str.contains("Authorization failed");
-                if is_auth_ban {
-                    warn!(
-                        key = %mask_key(&key_str),
-                        "上游 403 Authorization failed；立即冷却"
-                    );
-                    self.key_pool.mark_bad(&key_str, None).await;
-                    self.metrics.inc_key_403_auth_cooldown();
-                } else {
-                    // 不带 Retry-After 的 429（或非 auth-ban 的 403）属于上游的
-                    // 确定性限流 / 区域-账号门控，*不是*认证失败。改用短路冷却
-                    //（`mark_bad(None) → cooldown.base_seconds`），让 cool_down_task
-                    // 在 60s 后把它无探测转回 active，或健康探测在 ready_at 后
-                    // 探活恢复。刻意**不**走 `mark_failure`：那条路径会累加
-                    // `fail_count` 并在达到 `auth_fail_threshold`（默认 3）时把
-                    // 该 key 置入 `Disabled`（兜底 `cooldown.max_seconds`=600s，
-                    // 且探测对 429 也救不回来）。一个被 NVIDIA 限流的合法 key
-                    // 累计 3 次这样的 429 就会被关进 600s 禁用，池在真实流量下
-                    // 会自我收缩到零。这里只降权（避免本轮重试再次命中它）+ 短冷却。
-                    warn!(
-                        key = %mask_key(&key_str),
-                        status = %status,
-                        "上游 {} 不带 Retry-After；短冷却（base_seconds），不计入禁用阈值",
-                        status.as_u16()
-                    );
-                    self.key_pool.mark_bad(&key_str, None).await;
+                self.retry_on_500
+            };
+            if !is_last_attempt && retry_enabled && req.retry_capacity_on_same_model {
+                let probe =
+                    status == StatusCode::SERVICE_UNAVAILABLE && self.probe_before_503_retry;
+                if !probe || self.probe_upstream_health().await {
+                    // 瞬态容量问题只降权，避免单钥池重试时没有可用密钥。
+                    self.key_pool.mark_transient_failure(&key_str).await;
+                    return Ok(AttemptResponse::Retry);
                 }
+                warn!(%client_req_id, "503 重试前健康探测失败，透传 503");
             }
+        } else if matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
+        ) {
+            // 无等待指令的 429/403 使用短冷却，避免计入连续认证失败阈值。
+            if status == StatusCode::FORBIDDEN
+                && std::str::from_utf8(&body_bytes)
+                    .is_ok_and(|body| body.contains("Authorization failed"))
+            {
+                self.metrics.inc_key_403_auth_cooldown();
+            }
+            warn!(key = %mask_key(&key_str), %status, "上游未给出等待时间，应用本地冷却");
+            self.key_pool.mark_bad(&key_str, None).await;
         }
 
         // ── 结构化失败日志（failure.log JSONL）──────────────────────────
@@ -2664,6 +2615,7 @@ impl Proxy {
                 metrics: self.metrics.clone(),
                 carry: String::new(),
                 feed_buf: Vec::new(),
+                sse: first_text.is_some().then_some(SseOutcome::Interrupted),
                 first_text,
                 usage: None,
                 saw_choices: false,
@@ -2806,6 +2758,7 @@ impl Proxy {
                 metrics: self.metrics.clone(),
                 carry: String::new(),
                 feed_buf: Vec::new(),
+                sse: None,
                 first_text: None,
                 usage: None,
                 saw_choices: false,
@@ -3047,6 +3000,7 @@ mod proxy_integration_tests {
             },
             model_aliases: std::collections::HashMap::new(),
             model_fallbacks: Default::default(),
+            model_capabilities: Default::default(),
             model_fallback_timeout_seconds: 0,
             allow_local_base_url: false,
             auth: AuthConfig::default(),
@@ -5383,6 +5337,53 @@ mod usage_accounting_tests {
         assert_eq!(u.total, Some(0));
     }
 
+    #[tokio::test]
+    async fn sse_outcome_survives_frame_boundaries_without_replay() {
+        for (data, expected) in [
+            (
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{}]}}]}\r\n\r\ndata: [DONE]",
+                SseOutcome::Completed,
+            ),
+            (
+                "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
+                SseOutcome::Unconfirmed,
+            ),
+            (
+                "data: {\"error\":{\"code\":503}}\n\ndata: [DONE]\n\n",
+                SseOutcome::UpstreamError,
+            ),
+            (
+                "event: error\ndata: unavailable\n\n",
+                SseOutcome::UpstreamError,
+            ),
+        ] {
+            let mut tap = UsageTap {
+                inner: futures_util::stream::iter(
+                    data.as_bytes()
+                        .chunks(1)
+                        .map(|b| Ok(Bytes::copy_from_slice(b))),
+                ),
+                metrics: Arc::new(Metrics::new()),
+                carry: String::new(),
+                feed_buf: Vec::new(),
+                first_text: None,
+                sse: Some(SseOutcome::Interrupted),
+                usage: None,
+                saw_choices: false,
+                saw_empty_choices: false,
+                saw_any_json: false,
+                status: Some(200),
+                client_req_id: String::new(),
+            };
+            let mut forwarded = Vec::new();
+            while let Some(bytes) = tap.next().await {
+                forwarded.extend_from_slice(&bytes.unwrap());
+            }
+            assert_eq!(forwarded, data.as_bytes());
+            assert_eq!(tap.sse, Some(expected));
+        }
+    }
+
     /// 直接驱动 `UsageTap::feed`，确认它抽出最后见到的 `usage`，包括 `data:`
     /// 行被拆在两个 chunk 里的情况。
     #[test]
@@ -5392,6 +5393,7 @@ mod usage_accounting_tests {
             metrics: Arc::new(Metrics::new()),
             carry: String::new(),
             feed_buf: Vec::new(),
+            sse: None,
             first_text: None,
             usage: None,
             saw_choices: false,
@@ -5430,6 +5432,7 @@ mod usage_accounting_tests {
             metrics: Arc::new(Metrics::new()),
             carry: String::new(),
             feed_buf: Vec::new(),
+            sse: None,
             first_text: None,
             usage: None,
             saw_choices: false,
@@ -5480,6 +5483,7 @@ mod usage_accounting_tests {
             metrics: Arc::new(Metrics::new()),
             carry: String::new(),
             feed_buf: Vec::new(),
+            sse: None,
             first_text: None,
             usage: None,
             saw_choices: false,

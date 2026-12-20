@@ -12,13 +12,8 @@
 //!   retry_attempt, retry_reason, error_kind
 //! 仅 FAILURE_LOG_INCLUDE_DETAILS=1 记录 detail、body_excerpt 和 body_summary。
 //!
-//! 轮转：文件默认无限增长，除非设了 `FAILURE_LOG_MAX_BYTES`（对*当前*
-//! 文件的字节上限）。当某行写入会让当前文件超过上限时，先把现有文件 rollover
-//! 到 `<path>.<unix-secs>`，再开新文件写入该行。0/不设（默认）则保持
-//! README 里调优历史所依赖的 append-only 旧行为。要做不停机轮转策略，
-//! 把 `FAILURE_LOG_MAX_BYTES` 配合外部 `logrotate` 用 `copytruncate`
-//!（进程内 handle 每行 flush、能扛截断），或靠上面的内置 roll。归档文件
-//! 本进程不压缩、不清理——保留期限请外部管理。
+//! FAILURE_LOG_MAX_BYTES 启用轮转，FAILURE_LOG_MAX_ARCHIVES 可选限制归档数。
+//! 仅管理本程序生成的 .archive- 加 20 位时间戳文件，保留原有秒级归档。
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -101,6 +96,7 @@ pub fn shutdown() {
 struct RotationState {
     inner: Option<RotationFile>,
     max_bytes: u64,
+    max_archives: usize,
 }
 struct RotationFile {
     file: File,
@@ -118,15 +114,30 @@ impl RotationState {
         let Some(st) = self.inner.as_mut() else {
             return;
         };
-        if st.written + line_len + 1 > self.max_bytes {
+        if st.written > 0 && st.written.saturating_add(line_len) >= self.max_bytes {
             let _ = st.file.flush();
-            let stamp = Local::now().timestamp();
-            match std::fs::rename(path, format!("{}.{}", path, stamp)) {
+            let mut stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let archive = loop {
+                let name = format!("{path}.archive-{stamp:020}");
+                if std::fs::symlink_metadata(&name).is_err() {
+                    break name;
+                }
+                stamp += 1;
+            };
+            match std::fs::rename(path, archive) {
                 Ok(_) => match OpenOptions::new().create(true).append(true).open(path) {
                     Ok(new) => {
                         set_private_perms(path, &new);
                         st.file = new;
                         st.written = 0;
+                        if self.max_archives > 0 {
+                            if let Err(e) = prune_archives(path, self.max_archives) {
+                                eprintln!("failure_log: 清理归档失败 ({path}): {e}");
+                            }
+                        }
                     }
                     Err(e) => {
                         eprintln!("failure_log: 轮转 reopen 失败（{}）：{}", path, e);
@@ -143,10 +154,47 @@ impl RotationState {
     }
 }
 
+fn prune_archives(path: &str, max: usize) -> std::io::Result<()> {
+    use std::path::Path;
+    let path = Path::new(path);
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(());
+    };
+    let prefix = format!("{name}.archive-");
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let filename = entry.file_name();
+        let Some(suffix) = filename.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
+            continue;
+        };
+        if suffix.len() == 20
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+            && entry.file_type()?.is_file()
+        {
+            files.push(entry.path());
+        }
+    }
+    files.sort_unstable();
+    let excess = files.len().saturating_sub(max);
+    for archive in files.into_iter().take(excess) {
+        std::fs::remove_file(archive)?;
+    }
+    Ok(())
+}
+
 fn open_rotation_state() -> RotationState {
     RotationState {
         inner: open_failure_file(),
         max_bytes: max_bytes_setting(),
+        max_archives: std::env::var("FAILURE_LOG_MAX_ARCHIVES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0),
     }
 }
 

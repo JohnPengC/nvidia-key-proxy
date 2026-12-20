@@ -145,3 +145,72 @@ fn reject_common_configuration_mistakes() {
         assert!(cfg.validate().is_err(), "{url}");
     }
 }
+
+#[test]
+fn rotation_limits_only_managed_archives() {
+    use std::fs;
+    if std::env::var_os("NVIDIA_ROTATION_CHILD").is_some() {
+        for i in 0..12 {
+            nvidia_key_proxy::failure_log::write_failure(
+                "POST",
+                "/v1/chat/completions",
+                "http://127.0.0.1",
+                "demo",
+                "local-only",
+                Some(503),
+                "upstream_5xx",
+                "",
+                "",
+                "",
+                0,
+                None,
+                i,
+                &format!("request-{i}"),
+                None,
+            );
+        }
+        nvidia_key_proxy::failure_log::shutdown();
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("nv-roll-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for name in [
+        "failure.log.1234",
+        "failure.log.archive-notes",
+        "other.log.archive-00000000000000000000",
+    ] {
+        fs::write(dir.join(name), "keep").unwrap();
+    }
+    let run = |limit: &str| {
+        assert!(Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env("NVIDIA_ROTATION_CHILD", "1")
+            .env("FAILURE_LOG_MAX_BYTES", "1")
+            .env("FAILURE_LOG_MAX_ARCHIVES", limit)
+            .current_dir(&dir)
+            .args(["--exact", "rotation_limits_only_managed_archives"])
+            .status()
+            .unwrap()
+            .success());
+        fs::read_dir(&dir).unwrap().count()
+    };
+    let count = run("0");
+    let retained = run("3");
+    let mut contents = fs::read_dir(&dir)
+        .unwrap()
+        .map(|f| fs::read_to_string(f.unwrap().path()).unwrap())
+        .collect::<Vec<_>>();
+    assert!(fs::read_to_string(dir.join("failure.log"))
+        .unwrap()
+        .contains("request-11"));
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(count, 15);
+    assert_eq!(retained, 7);
+    contents.retain(|s| s != "keep");
+    assert_eq!(contents.len(), 4);
+    for i in 8..12 {
+        assert!(contents
+            .iter()
+            .any(|line| line.contains(&format!("request-{i}"))));
+    }
+}
