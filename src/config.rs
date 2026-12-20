@@ -22,6 +22,23 @@ pub struct ModelCapabilities {
     pub streaming: Option<bool>,
 }
 
+#[derive(Deserialize, PartialEq, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct SlowModel {
+    pub header_seconds: u32,
+    pub consecutive: u32,
+    pub cooldown_seconds: u32,
+}
+
+#[derive(Deserialize, PartialEq, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduledProbe {
+    pub interval_seconds: u32,
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub timeout_seconds: Option<u32>,
+}
+
 #[derive(Deserialize, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -65,6 +82,10 @@ pub struct Config {
     pub model_fallback_timeout_seconds: u64,
     #[serde(default)]
     pub model_header_timeout_seconds: std::collections::HashMap<String, u64>,
+    #[serde(default)]
+    pub alias_fallback_timeout_seconds: std::collections::HashMap<String, u64>,
+    pub slow_model: Option<SlowModel>,
+    pub scheduled_probe: Option<ScheduledProbe>,
     /// 允许 `base_url` 指向 loopback / localhost 地址。默认关闭，
     /// 因为生产环境绝不应以 example.com/localhost 为目标；但开启它
     /// 在开发 / 集成测试时把代理指向本地 NVIDIA 兼容 mock 很方便。
@@ -907,6 +928,39 @@ impl Config {
                 && id.bytes().all(|b| b.is_ascii_graphic())
                 && self.model_aliases.get(id).is_none_or(|target| target == id)
         };
+        if !self.alias_fallback_timeout_seconds.keys().all(|alias| {
+            self.model_aliases
+                .get(alias)
+                .is_some_and(|id| self.model_fallbacks.contains_key(id))
+        }) {
+            return Err("alias_fallback_timeout_seconds 必须使用已配置备用链的别名".into());
+        }
+        if self
+            .slow_model
+            .as_ref()
+            .is_some_and(|s| s.header_seconds == 0 || s.consecutive == 0 || s.cooldown_seconds == 0)
+        {
+            return Err("slow_model 的三个参数都必须大于零".into());
+        }
+        if let Some(s) = &self.scheduled_probe {
+            let mut seen = std::collections::HashSet::new();
+            if s.interval_seconds < 60
+                || s.timeout_seconds == Some(0)
+                || s.models.is_empty()
+                || !s.models.iter().all(|id| {
+                    valid_target(id)
+                        && seen.insert(id)
+                        && (self.model_aliases.values().any(|m| m == id)
+                            || self.model_fallbacks.contains_key(id)
+                            || self.model_fallbacks.values().flatten().any(|m| m == id))
+                })
+            {
+                return Err(
+                    "scheduled_probe 需要至少 60 秒的间隔、正超时以及已配置且不重复的实际模型 ID"
+                        .into(),
+                );
+            }
+        }
         if !self.model_header_timeout_seconds.keys().all(valid_target) {
             return Err("model_header_timeout_seconds 须使用真实模型 ID".into());
         }
@@ -1624,6 +1678,9 @@ mod config_validation_tests {
             model_capabilities: Default::default(),
             model_fallback_timeout_seconds: 0,
             model_header_timeout_seconds: Default::default(),
+            alias_fallback_timeout_seconds: Default::default(),
+            slow_model: None,
+            scheduled_probe: None,
             allow_local_base_url: false,
             auth: AuthConfig::default(),
             inject_stream_usage: true,

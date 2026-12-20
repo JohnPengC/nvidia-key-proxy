@@ -1,7 +1,6 @@
 use crate::{
     protocol::{frame, Frame},
     proxy::{estimate_json_prompt, EstPromptCosts},
-    Config,
 };
 use serde_json::{json, Value};
 use std::{
@@ -57,6 +56,7 @@ struct Stream {
     done: bool,
     error: bool,
     text: String,
+    first_reasoning: Option<u64>,
     first_text: Option<u64>,
     first_tool: Option<u64>,
     tools: BTreeMap<u64, (String, String)>,
@@ -94,6 +94,12 @@ impl Stream {
                     self.usage = counts;
                 }
                 let delta = &v["choices"][0]["delta"];
+                if delta["reasoning_content"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    self.first_reasoning.get_or_insert(ms);
+                }
                 if let Some(text) = delta["content"].as_str().filter(|t| !t.is_empty()) {
                     self.first_text.get_or_insert(ms);
                     self.text.push_str(text);
@@ -167,23 +173,30 @@ fn content_result(check: &str, v: &Value) -> &'static str {
     }
 }
 
-pub(super) async fn one(
+pub(crate) async fn one(
     client: &reqwest::Client,
-    c: &Config,
+    base_url: &str,
+    key: &str,
     opts: &super::Options,
     model: &str,
     check: &str,
 ) -> Value {
-    let body = request(model, check);
+    let mut body = request(model, check);
     let start = Instant::now();
     let mut row = json!({"estimated_prompt_tokens":estimate_json_prompt(&body,&EstPromptCosts::default_costs())});
+    if let Some(effort) = &opts.reasoning_effort {
+        body["reasoning_effort"] = json!(effort);
+        row["reasoning_effort"] = json!(effort);
+    }
+    let mut stream = Stream::default();
+    let mut streaming = false;
     let result = async {
         let mut resp = client
             .post(format!(
                 "{}/v1/chat/completions",
-                c.base_url.trim_end_matches('/')
+                base_url.trim_end_matches('/')
             ))
-            .bearer_auth(&c.keys[opts.key_index])
+            .bearer_auth(key)
             .timeout(Duration::from_secs(opts.timeout.unwrap_or(120).into()))
             .json(&body)
             .send()
@@ -192,8 +205,15 @@ pub(super) async fn one(
         row["headers_ms"] = json!(start.elapsed().as_millis());
         row["http_status"] = json!(status.as_u16());
         row["retry_after"] = json!(resp.headers().contains_key("retry-after"));
-        let streaming = status.is_success() && body["stream"] == true;
-        let mut stream = Stream::default();
+        if let Some(delay) = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|h| h.to_str().ok())
+            .and_then(crate::proxy::parse_retry_after)
+        {
+            row["retry_after_seconds"] = json!(delay);
+        }
+        streaming = status.is_success() && body["stream"] == true;
         let mut data = Vec::new();
         let mut total = 0;
         while let Some(chunk) = resp.chunk().await? {
@@ -212,10 +232,6 @@ pub(super) async fn one(
         }
         if streaming {
             stream.feed(b"\n", start.elapsed().as_millis() as u64);
-            row["first_text_ms"] = json!(stream.first_text);
-            row["first_tool_ms"] = json!(stream.first_tool);
-            row["done"] = json!(stream.done);
-            row["usage"] = stream.usage.clone();
             return Ok(stream.result(check));
         }
         let v = serde_json::from_slice(&data).unwrap_or_default();
@@ -223,6 +239,14 @@ pub(super) async fn one(
         Ok::<_, reqwest::Error>(content_result(check, &v))
     }
     .await;
+    // Keep partial timings even if the stream stalls or disconnects.
+    if streaming {
+        row["first_reasoning_ms"] = json!(stream.first_reasoning);
+        row["first_text_ms"] = json!(stream.first_text);
+        row["first_tool_ms"] = json!(stream.first_tool);
+        row["done"] = json!(stream.done);
+        row["usage"] = stream.usage;
+    }
     if let Err(error) = &result {
         row["failure_stage"] = json!(if error.is_connect() {
             "connect"

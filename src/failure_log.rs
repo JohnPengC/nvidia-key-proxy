@@ -19,7 +19,6 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::sync::Mutex;
 
-use chrono::Local;
 use serde_json::{json, Value};
 
 use crate::key_pool::mask_key;
@@ -243,7 +242,7 @@ fn log_path() -> String {
 /// 生成一个短的、近单调的请求 id：unix 秒数 + per-process 计数。不是全局
 /// 唯一，但在一个代理生命周期内足以把同一 client 请求的重试关联起来。
 fn gen_req_id(counter: u64) -> String {
-    let secs = Local::now().timestamp();
+    let secs = time::OffsetDateTime::now_utc().unix_timestamp();
     format!("r{:x}_{:x}", secs, counter)
 }
 
@@ -280,8 +279,7 @@ pub fn write_failure(
         writer.get_or_insert_with(spawn_writer_thread).tx.clone()
     };
 
-    let now = Local::now();
-    let ts = now.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+    let ts = crate::local_timestamp(false);
 
     let mut entry = json!({
         "ts": ts,

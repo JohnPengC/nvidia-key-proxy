@@ -124,12 +124,10 @@ async fn probes_limit_calls_and_verify_streaming_tools() {
     let requests = up.received_requests().await.unwrap();
     assert_eq!(requests.len(), 5);
     for req in &requests[1..] {
-        assert!(
-            req.headers
-                .iter()
-                .any(|(k, v)| k.as_str() == "authorization"
-                    && v.as_str() == "Bearer nvapi-local-next")
-        );
+        assert!(req
+            .headers
+            .iter()
+            .any(|(k, v)| k.as_str() == "authorization" && v == "Bearer nvapi-local-next"));
     }
 }
 #[test]
@@ -360,4 +358,338 @@ async fn probe_reports_stage_when_headers_are_missing() {
     let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["results"][0]["result"], "timeout");
     assert_eq!(report["results"][0]["failure_stage"], "before_headers");
+}
+
+#[tokio::test]
+async fn example_routes_qwen_fast_directly_even_with_glm_failover() {
+    let glm = "z-ai/glm-5.3-flash";
+    let qwen = "qwen/qwen4-35b-a3b";
+    let sample = format!(
+        "{}\n[model_fallbacks]\n\"{glm}\"=[\"{qwen}\"]\n",
+        include_str!("../config.toml.example")
+    );
+    for (alias, expected) in [
+        ("qwen-fast", json!([qwen])),
+        ("my-chat", json!([glm, qwen])),
+    ] {
+        let out = cli(&sample, &["--explain-route", alias, "--json"], false).await;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()["order"],
+            expected
+        );
+    }
+    let up = MockServer::start().await;
+    Mock::given(matchers::body_partial_json(json!({"model":qwen})))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!({"choices":[{"message":{"role":"assistant","content":"ok"}}]}),
+            ),
+        )
+        .expect(1)
+        .mount(&up)
+        .await;
+    let mut c: Config = toml::from_str(&sample).unwrap();
+    c.base_url = up.uri();
+    c.allow_local_base_url = true;
+    c.keys = vec!["nvapi-local-first".into()];
+    c.validate().unwrap();
+    let state = AppState::new(c);
+    let response = request()
+        .method("POST")
+        .path("/v1/chat/completions")
+        .json(&json!({"model":"qwen-fast","messages":[{"role":"user","content":"Hi"}]}))
+        .reply(&build_routes(&state))
+        .await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(up.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn probe_effort_is_explicit_and_scoped_to_one_model() {
+    let up = MockServer::start().await;
+    let cfg = format!("base_url='{}'\nallow_local_base_url=true\n{CFG}", up.uri());
+    let flag = "--probe-reasoning-effort";
+    for args in [
+        vec!["--check-config", "--model", "chat", flag, "low"],
+        vec!["--check-config", "--probe", flag, "low"],
+        vec![
+            "--check-config",
+            "--probe",
+            "--model",
+            "chat",
+            flag,
+            "invalid",
+        ],
+    ] {
+        assert!(!cli(&cfg, &args, true).await.status.success());
+    }
+    assert!(up.received_requests().await.unwrap().is_empty());
+    Mock::given(matchers::method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"main"}]})))
+        .mount(&up)
+        .await;
+    Mock::given(matchers::method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            include_str!("fixtures/nvidia/stream.sse"),
+            "text/event-stream",
+        ))
+        .mount(&up)
+        .await;
+    for effort in [Some("low"), None] {
+        let mut args = vec![
+            "--check-config",
+            "--probe",
+            "--model",
+            "chat",
+            "--checks",
+            "stream",
+            "--json",
+        ];
+        if let Some(value) = effort {
+            args.extend([flag, value]);
+        }
+        let out = cli(&cfg, &args, true).await;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let row = &report["results"][0];
+        assert_eq!(row["reasoning_effort"].as_str(), effort);
+        assert!(
+            row["first_reasoning_ms"].as_u64().unwrap() <= row["first_text_ms"].as_u64().unwrap()
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("hidden"));
+        let body = up
+            .received_requests()
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .body_json::<Value>()
+            .unwrap();
+        assert_eq!(body["model"], "main");
+        assert_eq!(
+            body.get("reasoning_effort").map(|v| v.as_str().unwrap()),
+            effort
+        );
+    }
+}
+
+#[tokio::test]
+async fn alias_windows_apply_to_primary_only_with_a_viable_backup() {
+    let cfg = format!("{CFG}\n[alias_fallback_timeout_seconds]\nchat=1\nother=0");
+    for (name, expected) in [("chat", 1), ("other", 0), ("main", 12)] {
+        let out = cli(&cfg, &["--explain-route", name, "--json"], false).await;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let plan: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(plan["targets"][0]["header_timeout_seconds"], expected);
+        assert_eq!(plan["targets"][1]["header_timeout_seconds"], 0);
+    }
+    let out = cli(
+        &cfg,
+        &[
+            "--explain-route",
+            "chat",
+            "--requires",
+            "tools",
+            "--prompt-tokens",
+            "14000",
+            "--json",
+        ],
+        false,
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["targets"][0]
+            ["header_timeout_seconds"],
+        0
+    );
+    assert!(!cli(
+        &format!("{cfg}\ntypo=4"),
+        &["--explain-route", "chat"],
+        false
+    )
+    .await
+    .status
+    .success());
+}
+
+#[tokio::test]
+async fn slow_primary_is_skipped_temporarily_then_recovers() {
+    let up = MockServer::start().await;
+    let ok =
+        ResponseTemplate::new(200).set_body_json(json!({"choices":[{"message":{"content":"ok"}}]}));
+    Mock::given(matchers::body_partial_json(json!({"model":"main"})))
+        .respond_with(ok.clone().set_delay(std::time::Duration::from_millis(1450)))
+        .up_to_n_times(1)
+        .mount(&up)
+        .await;
+    Mock::given(matchers::body_partial_json(json!({"model":"main"})))
+        .respond_with(ok.clone().set_delay(std::time::Duration::from_millis(350)))
+        .mount(&up)
+        .await;
+    Mock::given(matchers::method("POST"))
+        .respond_with(ok)
+        .mount(&up)
+        .await;
+    let state = AppState::new(config(&up, "[rate_limiter]\nqps_per_key=0"));
+    let mut cfg = config(
+        &up,
+        r#"
+[rate_limiter]
+qps_per_key=0
+[alias_fallback_timeout_seconds]
+chat=1
+[slow_model]
+header_seconds=1
+consecutive=1
+cooldown_seconds=1
+"#,
+    );
+    cfg.concurrency_limit_per_model.insert("main".into(), 1);
+    state.reload(cfg).await.unwrap();
+    let routes = build_routes(&state);
+    for _ in 0..2 {
+        let r = chat().reply(&routes).await;
+        assert_eq!(r.headers()["x-proxy-model"], "backup");
+    }
+    assert_eq!(up.received_requests().await.unwrap().len(), 3);
+    let health = &dashboard(&state).await["models"]["main"];
+    assert_eq!(health["switches"]["slow_model"], 1);
+    assert!(health["slow_remaining_seconds"].as_u64().unwrap() > 0);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    // Only the trial request may queue for the primary while it recovers.
+    let (trial, parallel) = tokio::join!(biased; chat().reply(&routes),chat().reply(&routes));
+    assert_eq!(trial.headers()["x-proxy-model"], "main");
+    assert_eq!(parallel.headers()["x-proxy-model"], "backup");
+    let health = &dashboard(&state).await["models"]["main"];
+    assert_eq!(health["slow_remaining_seconds"], 0);
+    assert!(health["trend"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["headers_ms"].is_number()));
+}
+
+#[tokio::test]
+async fn schedule_is_opt_in_and_checks_only_configured_targets() {
+    let up = MockServer::start().await;
+    let cfg=format!("base_url='{}'\nallow_local_base_url=true\n{CFG}\n[scheduled_probe]\ninterval_seconds=300\nmodels=['main']",up.uri());
+    assert!(cli(&cfg, &["--validate"], true).await.status.success());
+    for invalid in [
+        cfg.replace("300", "1"),
+        cfg.replace("['main']", "['typo']"),
+        cfg.replace("['main']", "[]"),
+        cfg.replace("['main']", "['main','main']"),
+    ] {
+        assert!(!cli(&invalid, &["--validate"], true).await.status.success());
+    }
+    assert!(up.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn scheduled_streams_are_serial_redacted_and_stop_on_reload() {
+    let up = MockServer::start().await;
+    Mock::given(matchers::method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            include_str!("fixtures/nvidia/stream.sse"),
+            "text/event-stream",
+        ))
+        .mount(&up)
+        .await;
+    let on = config(
+        &up,
+        "[scheduled_probe]\ninterval_seconds=60\nmodels=['main','backup']",
+    );
+    let state = AppState::new(on);
+    let task = tokio::spawn(state.clone().scheduled_probes());
+    for (index, model) in ["main", "backup"].iter().enumerate() {
+        tokio::task::yield_now().await;
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        tokio::time::resume();
+        let mut data = dashboard(&state).await;
+        for _ in 0..50 {
+            if data["models"][model]["probe"]["result"] == "ok" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            data = dashboard(&state).await;
+        }
+        let row = &data["models"][model];
+        assert_eq!(row["probe"]["result"], "ok");
+        assert!(row["probe"]["first_text_ms"].is_number());
+        assert_eq!(row["attempts"], 0);
+        assert!(!data.to_string().contains("hidden"));
+        assert!(!data.to_string().contains("nvapi-"));
+        let calls = up.received_requests().await.unwrap();
+        assert_eq!(calls.len(), index + 1);
+        assert_eq!(calls[index].body_json::<Value>().unwrap()["model"], *model);
+    }
+    state.reload(config(&up, "")).await.unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(65)).await;
+    tokio::time::resume();
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    assert_eq!(up.received_requests().await.unwrap().len(), 2);
+    assert!(dashboard(&state).await["models"]["main"]["probe"].is_null());
+    task.abort();
+}
+
+#[tokio::test]
+async fn slow_disconnect_uses_backup_instead_of_repeating_the_long_wait() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut cfg: Config=toml::from_str(&format!("base_url='http://{addr}'\nallow_local_base_url=true\nkeys=['nvapi-local-only']\n{CFG}\n[slow_model]\nheader_seconds=1\nconsecutive=1\ncooldown_seconds=60")).unwrap();
+    cfg.retry.backoff_base_ms = 0;
+    let state = AppState::new(cfg);
+    let server = tokio::spawn(async move {
+        for i in 0..2 {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let mut used = 0;
+            loop {
+                let n = conn.read(&mut buf[used..]).await.unwrap();
+                assert!(n > 0);
+                used += n;
+                if buf[..used].ends_with(b"}") {
+                    break;
+                }
+            }
+            if i == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
+            } else {
+                conn.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await
+                .unwrap();
+            }
+        }
+    });
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        chat().reply(&build_routes(&state)),
+    )
+    .await
+    .unwrap();
+    server.await.unwrap();
+    assert_eq!(response.headers()["x-proxy-model"], "backup");
+    assert_eq!(
+        dashboard(&state).await["models"]["main"]["switches"]["slow_disconnect"],
+        1
+    );
 }

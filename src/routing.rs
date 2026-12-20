@@ -85,6 +85,7 @@ pub(crate) struct Policy {
     limits: HashMap<String, u64>,
     default_limit: u64,
     fallback_timeout: u64,
+    alias_timeouts: HashMap<String, u64>,
     timeouts: HashMap<String, u64>,
 }
 impl Policy {
@@ -95,6 +96,7 @@ impl Policy {
             limits: c.request_max_prompt_tokens_per_model.clone(),
             default_limit: c.request_max_prompt_tokens,
             fallback_timeout: c.model_fallback_timeout_seconds,
+            alias_timeouts: c.alias_fallback_timeout_seconds.clone(),
             timeouts: c.model_header_timeout_seconds.clone(),
         }
     }
@@ -111,12 +113,19 @@ impl Policy {
             .copied()
             .unwrap_or(self.default_limit)
     }
-    pub fn timeout(&self, model: &str, can_switch: bool) -> u64 {
-        self.timeouts.get(model).copied().unwrap_or(if can_switch {
-            self.fallback_timeout
-        } else {
-            0
-        })
+    pub fn timeout(&self, model: &str, alias: Option<&str>, can_switch: bool) -> u64 {
+        let specific = self.timeouts.get(model).copied();
+        if can_switch {
+            if let Some(&seconds) = alias.and_then(|name| self.alias_timeouts.get(name)) {
+                // A shorter alias window cannot relax a hard per-target deadline.
+                return match specific {
+                    Some(cap) if cap > 0 && seconds > 0 => cap.min(seconds),
+                    Some(cap) if seconds == 0 => cap,
+                    _ => seconds,
+                };
+            }
+        }
+        specific.unwrap_or(if can_switch { self.fallback_timeout } else { 0 })
     }
     pub fn skip(
         &self,
@@ -163,7 +172,11 @@ pub fn explain(c: &Config, name: &str, needs: &Requirements, prompt: Option<u64>
         let Some(i) = order.iter().position(|m| *m == model) else {
             continue;
         };
-        row["header_timeout_seconds"] = json!(p.timeout(model, i < retries && i + 1 < order.len()));
+        row["header_timeout_seconds"] = json!(p.timeout(
+            model,
+            (i == 0).then_some(name),
+            i < retries && i + 1 < order.len()
+        ));
         row["within_attempt_budget"] = json!(i <= retries);
     }
     let total = if needs.streaming && c.request_timeout_streaming_seconds > 0 {

@@ -6,6 +6,8 @@ Point an OpenAI Chat Completions client at a local endpoint and keep your NVIDIA
 
 Use it on a workstation or a single shared server. Model inference runs on NVIDIA's hosted service. No local GPU, database, or frontend build is required. This independent community project is unaffiliated with NVIDIA.
 
+Already have a packaged build? Follow the [binary quick start](docs/binary.md) for checksums and Windows, Linux or macOS instructions.
+
 ## Build and try it without an API key
 
 Install [stable Rust and Cargo](https://rustup.rs/). The demo uses only the Python 3.11+ standard library. Run these commands in Bash or Zsh.
@@ -56,6 +58,8 @@ curl -N http://127.0.0.1:8888/v1/chat/completions \
   -d '{"model":"my-chat","stream":true,"max_tokens":128,"messages":[{"role":"user","content":"Say hello."}]}'
 ```
 
+The sample routes `my-chat` to GLM and `qwen-fast` directly to Qwen. Choose `qwen-fast` for short interactive requests to skip the wait for GLM. Automatic failover is opt-in and independent of the direct alias. A model name does not guarantee a response time.
+
 Set the SDK base URL to `http://127.0.0.1:8888/v1`, model to `my-chat`, and key to `local` for the default loopback setup. With front-door authentication enabled, use the proxy bearer token instead. Keep the upstream `base_url` free of `/v1`. The Responses and Anthropic Messages APIs are unsupported.
 
 ## Check a route and verify model capabilities
@@ -75,6 +79,10 @@ The next command sends up to two real requests using synthetic inputs. Select an
 ## Operations
 
 - Open the [dashboard](http://127.0.0.1:8888/dashboard) or scrape `/metrics`. Dashboard data requires the admin token when configured, then the front-door token when enabled. Without either, access is restricted to a loopback listener and local connections.
+- With a backup configured, set `alias_fallback_timeout_seconds = { "my-chat" = 30 }` at the top of the file to shorten just that alias’s primary header wait. Explicit positive model deadlines still apply. Use `--explain-route` to check the effective window.
+- Optional `[slow_model]` settings in the sample let repeated slow headers temporarily route traffic to a compatible backup. After cooldown one normal request tests recovery. No extra probe is needed.
+- The dashboard shows five-second median latency trends for headers and first text. Optional `[scheduled_probe]` sends one synthetic streaming chat per interval, cycling through the specified upstream IDs. It consumes quota, shares the proxy’s limits and is disabled by default.
+- For slow responses, run a `stream` probe with `--model my-chat --json`. Compare `headers_ms`, `first_reasoning_ms` and `first_text_ms` from the same request. Retry with `--probe-reasoning-effort low` to compare GLM settings. Each run uses one inference and leaves proxy defaults unchanged.
 - To enable failover, uncomment `[model_fallbacks]` and its example in the configuration. Use actual upstream IDs. Confirm that every candidate supports your tools, inputs and context length. Retries and model switches share a single budget. The proxy does not replay streams after delivery starts.
 - Add a table such as `[model_capabilities."vendor/model"]` for a backup. Set any of `tools`, `images`, `audio`, `structured_output` or `streaming` to `false` to skip it for matching requests. Unset fields allow the attempt. This filter leaves the primary unchanged.
 - HTTP 2xx and SSE outcomes are counted separately. Check `proxy_sse_outcomes_total` for completion markers, upstream errors, unconfirmed endings and interruptions. Reducing a concurrency cap counts streams already in progress. Explicit upstream cooldowns can exceed `cooldown.max_seconds`.

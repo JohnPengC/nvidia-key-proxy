@@ -14,6 +14,8 @@ export NVIDIA_CONFIG_PATH="$PWD/config.toml"
 
 第一条检查命令只查询目录。第二条按不同目标依次进行真实对话，使用第一把密钥，每个目标最多生成 128 个 token。它不会测完所有密钥，且需要实际推理额度。目录中的 `listed` 仅说明发现了模型。确认 `probe=ok` 后，再按应用需要验证中文长上下文、SSE 结束事件及工具调用参数。迁移时检查原别名的提示上限和并发设置。在面板确认配置版本更新。
 
+使用示例配置时，`my-chat` 先请求 GLM，`qwen-fast` 直接请求 Qwen。已有配置可在现有 `[model_aliases]` 表中加入 `"qwen-fast" = "qwen/qwen4-35b-a3b"`，保留原来的别名与备用链。用 `--explain-route qwen-fast` 检查实际路由。
+
 用 `--explain-route my-chat --requires tools,streaming` 预览候选顺序。要检测特定模型，使用 `--check-config --probe --model my-chat --checks stream,tools --max-probe-requests 2 --json`，详见[兼容性与路由验证](nvidia-roadmap.md)。
 
 ## 运行时排查
@@ -39,6 +41,7 @@ export NVIDIA_CONFIG_PATH="$PWD/config.toml"
 | 变更 | 生效方式 |
 |---|---|
 | `keys`、`model_aliases`、`model_fallbacks`、`model_capabilities`、`model_fallback_timeout_seconds` | 自动加载 |
+| `alias_fallback_timeout_seconds`、`slow_model`、`scheduled_probe` | 自动加载。变更体检计划或密钥清单会清空旧的定时体检结果，并重新等待首次间隔 |
 | 请求及流式超时、`model_header_timeout_seconds`、`retry`、重试开关和退避、`rate_limiter.token_wait_ms` | 自动加载 |
 | 模型并发、排队超时、输入与输出 token 上限、估算成本、空壳策略、流式 usage 注入 | 自动加载 |
 | 监听、鉴权、上游 URL 与连接池、请求体字节上限、观测设置、限流速率、分组及桶容量、健康检查、冷却及熔断阈值 | 重启 |
@@ -48,6 +51,8 @@ export NVIDIA_CONFIG_PATH="$PWD/config.toml"
 显式变更密钥列表时，生效的完整清单会替代运行时增删的结果。保留密钥继续使用原有令牌桶、冷却和熔断状态。仅调整其他字段不会覆盖管理接口的临时密钥变更。配置变更不主动中断已有流。下调并发上限时，旧流继续占用名额。在途数降到新上限以下前，新请求会等待或排队超时。扩容和解除上限会唤醒排队请求。
 
 ## 面板读数
+
+点击模型名可查看近十分钟的[响应头与正文趋势](images/model-health.png)。空白时间段表示没有匹配样本，红点表示未收到响应头。模型暂避期间会显示剩余秒数。别名旁的秒数是该别名设置的切换等待窗口，最终生效值用离线预览核对。定时体检结果单独列出，详见[启用条件与额度](reference.md#定时体检)。
 
 进入 `/dashboard`，按需在页面输入令牌。页面不提供写配置、管理密钥或触发推理的操作。成功率按已产生 HTTP 结果的转发请求计算。平均耗时截至代理交出响应，点击模型名可查看延迟和切换原因，完整传输耗时也可查看 Prometheus 的响应体时长。路由表显示已配置的主备关系及退役缓存剩余时间，目录可用性和推理能力需另行体检。
 

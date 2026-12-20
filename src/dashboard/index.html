@@ -54,9 +54,12 @@
     <div class="bar"><span class="kicker">最近 10 分钟 · 模型观测</span><button id="closeDetail">关闭</button></div>
     <h2 id="detailTitle"></h2>
     <p id="modelSummary"></p>
+    <div class="trendLegend"><b>5 秒 P50</b><span>响应头</span><span>首段正文</span><span>无响应头</span></div>
+    <svg id="trend" viewBox="0 0 400 120" role="img" aria-label="近十分钟的响应头和首段正文延迟"></svg>
     <div class="distribution" id="distribution"></div>
     <p id="streamSummary"></p>
     <p id="reasons"></p>
+    <p id="probeSummary"></p>
     <p id="advice"></p>
     <small>延迟为分桶上界。单项不足 20 条时隐藏 P95。重启后清空。</small>
   </dialog>

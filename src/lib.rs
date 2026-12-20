@@ -17,7 +17,6 @@ mod runtime;
 
 use std::sync::Arc;
 
-use chrono::Local;
 use tracing::error;
 use tracing_subscriber::EnvFilter;
 use warp::http::StatusCode;
@@ -29,11 +28,21 @@ use crate::key_pool::KeyPool;
 use crate::metrics::Metrics;
 use crate::proxy::Proxy;
 
+fn local_timestamp(with_zone: bool) -> String {
+    use time::{macros::format_description, OffsetDateTime};
+    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+    let format = if with_zone {
+        format_description!("[year]-[month]-[day] [hour]:[minute]:[second].[subsecond digits:3] [offset_hour sign:mandatory]:[offset_minute]")
+    } else {
+        format_description!("[year]-[month]-[day] [hour]:[minute]:[second].[subsecond digits:3]")
+    };
+    now.format(format).unwrap_or_else(|_| now.to_string())
+}
+
 struct LocalTimer;
 impl tracing_subscriber::fmt::time::FormatTime for LocalTimer {
     fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
-        let now = Local::now();
-        write!(w, "{}", now.format("%Y-%m-%d %H:%M:%S%.3f %:z"))
+        w.write_str(&local_timestamp(true))
     }
 }
 
@@ -348,7 +357,7 @@ pub async fn handle_rejection(err: Rejection) -> Result<impl Reply, Rejection> {
         let res = warp::http::Response::builder()
             .status(StatusCode::UNAUTHORIZED)
             .header("WWW-Authenticate", "Bearer")
-            .body(warp::hyper::Body::from("Authentication required"))
+            .body(Into::into("Authentication required"))
             .unwrap();
         return Ok(res);
     } else if err.find::<AdminDisabled>().is_some() {
@@ -408,7 +417,7 @@ pub async fn handle_rejection(err: Rejection) -> Result<impl Reply, Rejection> {
 struct BadRequestBody(&'static str);
 impl warp::reject::Reject for BadRequestBody {}
 
-/// 请求 body 超出限长时返回的 rejection。表现为 413。warp 0.3.7 内建的
+/// 请求 body 超出限长时返回的 rejection。表现为 413。Warp 内建的
 /// `reject::PayloadTooLarge`/`payload_too_large()` 均为 `pub(crate)` 私有，
 /// 外部无法构造，只能自带一个等价的 custom rejection。
 #[derive(Debug, Clone)]
@@ -508,11 +517,11 @@ fn json_reply<T: serde::Serialize>(status: u16, val: &T) -> warp::reply::Respons
     warp::http::Response::builder()
         .status(status)
         .header("content-type", "application/json")
-        .body(warp::hyper::Body::from(body))
+        .body(Into::into(body))
         .unwrap_or_else(|_| {
             warp::http::Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(warp::hyper::Body::empty())
+                .body(Default::default())
                 .unwrap()
         })
 }

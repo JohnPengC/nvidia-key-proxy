@@ -56,6 +56,13 @@ impl Mode {
                 "--max-probe-requests" if !explain => {
                     options.max_requests = Some(it.next()?.parse().ok()?)
                 }
+                "--probe-reasoning-effort" if !explain => {
+                    let effort = it.next()?;
+                    if !matches!(effort, "low" | "high" | "max") {
+                        return None;
+                    }
+                    options.reasoning_effort = Some(effort.into());
+                }
                 "--probe-timeout-seconds" if !explain => {
                     options.timeout = Some(it.next()?.parse::<std::num::NonZeroU32>().ok()?.get());
                 }
@@ -85,6 +92,9 @@ impl Mode {
                 tokens,
                 json: options.json,
             });
+        }
+        if options.reasoning_effort.is_some() && (!probe || options.model.is_none()) {
+            return None;
         }
         if !probe
             && [

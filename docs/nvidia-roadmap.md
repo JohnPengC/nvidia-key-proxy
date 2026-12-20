@@ -71,15 +71,35 @@ tools = false
 | `catalog` | `listed` 仅说明模型在目录中。当前密钥的实际可用性看推理结果 |
 | `result`、`capability` | 只有样本通过时标为 `verified`。其余为 `unknown`，可以通过结果码区分限流、模型异常、格式不符或未执行 |
 | `failure_stage` | 连接阶段 `connect`、响应头到达前 `before_headers` 或读取正文期间 `body`。仅网络或超时失败时提供 |
-| `headers_ms`、`first_text_ms`、`first_tool_ms`、`elapsed_ms` | 分别看等待响应头、正文、工具调用与整次检查的时间。工具流可能没有正文 |
+| `headers_ms`、`first_reasoning_ms`、`first_text_ms`、`first_tool_ms`、`elapsed_ms` | 从发起请求起算，分别对应响应头、首次非空推理片段、正文、工具调用与整次检查。工具流可能没有正文 |
 | `usage`、`estimated_prompt_tokens` | 对比上游实际报告和本地粗估。没有 usage 时无法据此确定实际用量 |
 | `planned_requests`、`sent_requests` | 比较计划和实际发起的推理数。认证异常、429 或明确等待指令会停止该密钥后续检查。退役、404 或降级只跳过该目标剩余检查 |
 
 单个样本不能证明所有工具、所有 Schema 或模型的最大上下文长度。图片和音频目前使用手动声明，体检不发送媒体。将确认不适用的能力设置为 `false`，详见[备用筛选](reference.md#按请求筛选备用模型)。
 
+### 诊断首段正文延迟
+
+以下三次检查使用同一条合成短提示，每次最多一次真实推理。可分开运行，遇到限流或等待指令时先暂停。示例使用真实 ID，已有不同别名也能运行。
+
+```bash
+probe_stream() {
+  ./target/release/nvidia-key-proxy --check-config --probe --checks stream \
+    --max-probe-requests 1 --probe-timeout-seconds 180 --json --model "$@"
+}
+probe_stream z-ai/glm-5.3-flash
+probe_stream z-ai/glm-5.3-flash --probe-reasoning-effort low
+probe_stream qwen/qwen4-35b-a3b
+```
+
+[NVIDIA 模型卡](https://build.nvidia.com/z-ai/glm-5-3-flash/modelcard)列出的 GLM 推理档位为 `low`、`high`、`max`，默认 `max`。体检选项 `--probe-reasoning-effort` 只与 `--probe --model` 一起使用，按指定档位直发该目标，省略时不传此字段。其他模型的支持情况可能不同。此选项不改变代理转发规则。
+
+- 若 `headers_ms` 已接近 `first_text_ms`，等待集中在收到响应头之前。仅凭客户端计时无法区分链路、上游调度和计算。需要马上交互时，可直接使用示例别名 `qwen-fast`。
+- 若响应头很快，推理到正文间隔较长，可对照不同档位的用量、耗时和回答质量。体检只记录首个非空 `reasoning_content` 的时间，不输出其内容。没有该字段不代表没有推理。
+- `--probe-timeout-seconds` 只限制单次体检。缩短代理的 `model_fallback_timeout_seconds` 会让慢请求更早切换，也可能增加备用调用和用量。先看多个时段的样本。
+
 ## 3. 比较模型的实际表现
 
-打开 [本机面板](http://127.0.0.1:8888/dashboard)，点击主模型或备用模型查看[模型详情](images/model-health.png)。来自代理的实时观测按五秒分桶，保留最近十分钟。独立体检不会写进面板。
+打开 [本机面板](http://127.0.0.1:8888/dashboard)，点击主模型或备用模型查看[模型详情](images/model-health.png)。来自代理的实时观测按五秒分桶，保留最近十分钟。CLI 独立体检不会写进面板。可按需启用[服务内定时体检](reference.md#定时体检)，查看最近结果。趋势图按五秒展示 P50，时间轴随已有样本在一到十分钟之间调整。
 
 - 响应头、首段正文、首个工具片段和整段流都从该次上游发送起计时，分位数取桶上界。超过 600 秒的分位数留空。各项少于 20 个样本时不显示 P95。
 - 面板建议按响应头 P95 的 1.2 倍向上取整到秒，仅供参考。未收到响应头的请求不会进入该分布。应同时查看超时、切换原因与总时限，为备用请求留出时间。

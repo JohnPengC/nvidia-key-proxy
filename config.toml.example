@@ -88,11 +88,29 @@ admin_token = ""
 [model_aliases]
 # 用 --check-config 核对目录，按需加 --probe 发起真实推理。
 "my-chat" = "z-ai/glm-5.3-flash"
+# 直接调用 Qwen，不先等待 GLM。此别名本身不启用故障转移。
+"qwen-fast" = "qwen/qwen4-35b-a3b"
 
 # 主备均使用实际模型 ID。按顺序填写 1～4 个备用目标。
 # 启用前确认备用模型支持当前请求的工具、图片与上下文长度。
 # [model_fallbacks]
 # "z-ai/glm-5.3-flash" = ["qwen/qwen4-35b-a3b"]
+
+# 启用上面的备用链后，可单独限制某个别名等待主模型响应头的时间。
+# [alias_fallback_timeout_seconds]
+# "my-chat" = 30
+
+# 可选。主模型连续两次慢响应后暂时优先使用兼容备用，冷却后用正常请求试恢复。
+# [slow_model]
+# header_seconds = 90
+# consecutive = 2
+# cooldown_seconds = 120
+
+# 可选。会消耗真实额度。每个间隔轮到一个已配置的真实模型，不使用用户消息。
+# [scheduled_probe]
+# interval_seconds = 1800
+# timeout_seconds = 180
+# models = ["z-ai/glm-5.3-flash", "qwen/qwen4-35b-a3b"]
 
 # 可选。只筛选备用目标，按实际验证结果填写，下面是虚构的文本目标。
 # false 表示携带该类输入或要求时跳过它。未声明的能力仍可尝试。

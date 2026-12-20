@@ -1,7 +1,8 @@
+use futures_util::StreamExt;
 use nvidia_key_proxy::{build_routes, AppState, Config};
 use serde_json::{json, Value};
 use std::time::Duration;
-use warp::{test::request, Filter};
+use warp::{test::request, Filter, Reply};
 use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
 
 const KEY: &str = "nvapi-local-only";
@@ -160,28 +161,29 @@ async fn cancellation_while_waiting_for_token_releases_load() {
 
 async fn stalled_stream(model: &str) -> (AppState, reqwest::Response) {
     let upstream = warp::any().map(|| {
-        let (mut tx, body) = warp::hyper::Body::channel();
-        tokio::spawn(async move {
-            tx.send_data(bytes::Bytes::from_static(b"data: {\"choices\":[{}]}\n\n"))
-                .await
-                .unwrap();
-            tokio::time::sleep(Duration::from_secs(5)).await;
+        let first = futures_util::stream::once(async {
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"data: {\"choices\":[{}]}\n\n"))
         });
+        let body = warp::reply::stream(first.chain(futures_util::stream::pending()))
+            .into_response()
+            .into_body();
         warp::http::Response::builder()
             .header("content-type", "text/event-stream")
             .body(body)
             .unwrap()
     });
-    let (addr, server) = warp::serve(upstream).bind_ephemeral(([127, 0, 0, 1], 0));
-    tokio::spawn(server);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(warp::serve(upstream).incoming(listener).run());
     let mut c = config(&format!("http://{addr}"));
     c.request_timeout_streaming_seconds = 1;
     c.concurrency_queue_timeout_ms = 30;
     c.concurrency_limit_per_model
         .insert(model.into(), if model == "queue" { 1 } else { 4 });
     let state = AppState::new(c);
-    let (addr, server) = warp::serve(build_routes(&state)).bind_ephemeral(([127, 0, 0, 1], 0));
-    tokio::spawn(server);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(warp::serve(build_routes(&state)).incoming(listener).run());
     let mut r = reqwest::Client::new()
         .post(format!("http://{addr}/v1/chat/completions"))
         .json(&json!({"stream":true,"model":model}))
@@ -368,21 +370,24 @@ async fn first_text_metric_ignores_reasoning_and_counts_once() {
 #[tokio::test]
 async fn truncated_json_before_commit_returns_gateway_error() {
     let upstream = warp::any().map(|| {
-        let (mut tx, body) = warp::hyper::Body::channel();
-        tokio::spawn(async move {
-            tx.send_data(bytes::Bytes::from_static(b"{\"choices\":["))
-                .await
-                .unwrap();
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            tx.abort();
+        let first = futures_util::stream::once(async {
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"{\"choices\":["))
         });
+        let end = futures_util::stream::once(async {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            Err(std::io::Error::other("truncated"))
+        });
+        let body = warp::reply::stream(first.chain(end))
+            .into_response()
+            .into_body();
         warp::http::Response::builder()
             .header("content-type", "application/json")
             .body(body)
             .unwrap()
     });
-    let (addr, server) = warp::serve(upstream).bind_ephemeral(([127, 0, 0, 1], 0));
-    tokio::spawn(server);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(warp::serve(upstream).incoming(listener).run());
     let state = AppState::new(config(&format!("http://{addr}")));
     let r = chat(&state, "m").await;
     assert_eq!(r.status(), 502);

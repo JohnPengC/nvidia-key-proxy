@@ -5,7 +5,7 @@ use tracing::{info, warn};
 
 use nvidia_key_proxy::{build_routes, init_tracing, AppState, Config};
 
-/// 优雅关停的硬上限。`bind_with_graceful_shutdown` 会在收到信号后排空在途请求，
+/// 优雅关停的硬上限。Warp graceful shutdown 会在收到信号后排空在途请求，
 /// 但**不设上限**——一个不配合的流式调用方（一直不读 body、TCP 半开）能让单个
 /// 监听 future 永不退出，进程像僵在那。我们给整个关停流程一个硬墙：超时后强杀，
 /// 让 orchestrator（k8s/k8s preStop / systemd）的 `terminationGracePeriodSeconds`
@@ -48,6 +48,7 @@ Usage: nvidia-key-proxy [OPTION]
   --check-config --probe  Run real inference (default: text, first key, consumes quota)
     --checks LIST         text,stream,tools,json,schema,long (long is opt-in)
     --probe-timeout-seconds N  Per probe timeout (default 120)
+    --probe-reasoning-effort LEVEL  low,high,max (requires --probe and --model)
     --model NAME          Only check this model or alias
     --key-index N         Select a key by position, starting at 1
     --max-probe-requests N  Refuse the entire plan if it exceeds N POSTs
@@ -134,6 +135,7 @@ async fn main() {
     // 构造 warp 路由。
     let routes = build_routes(&state);
     let monitor = tokio::spawn(state.clone().monitor());
+    let probes = tokio::spawn(state.clone().scheduled_probes());
     let addr: SocketAddr = state
         .config
         .listen_addr
@@ -144,8 +146,8 @@ async fn main() {
     // `localhost` 解析到 `::1` 的 client 也能连上（macOS 把 ::1 排在最前）。
     // 但在 Linux（默认 `net.ipv6.bindv6only=0`）下，`[::]:port` 已经覆盖
     // IPv4-mapped 空间，再绑 `0.0.0.0:port` 就会 `EADDRINUSE` 让
-    // `bind_with_graceful_shutdown` panic——生产 Linux 部署刚启动就崩。此处用
-    // try_bind 跳过不可用的额外地址（仅在双栈冲突时丢弃 IPv6 bind；macOS 会
+    // Warp graceful shutdown panic——生产 Linux 部署刚启动就崩。此处用
+    // TcpListener::bind 跳过不可用的额外地址（仅在双栈冲突时丢弃 IPv6 bind；macOS 会
     // 得到两个监听 socket，不影响）。
     let mut addrs = vec![addr];
     if addr.ip().is_unspecified() && addr.is_ipv4() {
@@ -160,8 +162,7 @@ async fn main() {
             "监听于 {}，指标路径 {}",
             a, state.config.observability.metrics_path
         );
-        let server = warp::serve(routes.clone());
-        let (_, fut) = match server.try_bind_with_graceful_shutdown(a, await_shutdown_signal()) {
+        let listener = match tokio::net::TcpListener::bind(a).await {
             Ok(x) => x,
             Err(e) => {
                 // 多半是 Linux 上 [::] 与 0.0.0.0 的 EADDRINUSE 冲突；
@@ -170,7 +171,12 @@ async fn main() {
                 continue;
             }
         };
-        server_handles.push(tokio::spawn(fut));
+        server_handles.push(tokio::spawn(
+            warp::serve(routes.clone())
+                .incoming(listener)
+                .graceful(await_shutdown_signal())
+                .run(),
+        ));
     }
 
     if server_handles.is_empty() {
@@ -190,6 +196,7 @@ async fn main() {
 
     // 先等关停信号，再给在途请求一个硬上限排空时间。
     await_shutdown_signal().await;
+    probes.abort();
     info!("收到关停信号，开始排空在途请求……");
 
     // 等所有监听者关停，或超时硬墙到——后者强退，避免坏 client 把进程卡死。

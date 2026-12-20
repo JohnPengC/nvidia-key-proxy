@@ -5,6 +5,8 @@ use tokio::sync::RwLock;
 
 pub(crate) struct Runtime {
     pub current: RwLock<Current>,
+    pub probe_changed: tokio::sync::watch::Sender<()>,
+    pub probes: RwLock<std::collections::HashMap<String, serde_json::Value>>,
     pub history: RwLock<VecDeque<[u64; 4]>>,
 }
 pub(crate) struct Current {
@@ -17,12 +19,14 @@ pub(crate) struct Current {
 impl Runtime {
     pub fn new(config: &Config, proxy: Proxy) -> Self {
         Self {
+            probe_changed: tokio::sync::watch::channel(()).0,
+            probes: Default::default(),
             current: RwLock::new(Current {
                 config: config.clone(),
                 proxy: Arc::new(proxy),
                 version: 1,
                 status: "active",
-                changed: chrono::Utc::now().timestamp(),
+                changed: time::OffsetDateTime::now_utc().unix_timestamp(),
             }),
             history: RwLock::new(VecDeque::with_capacity(121)),
         }
@@ -46,6 +50,9 @@ fn compatible(old: &Config, next: &Config) -> bool {
         model_capabilities,
         model_fallback_timeout_seconds,
         model_header_timeout_seconds,
+        alias_fallback_timeout_seconds,
+        slow_model,
+        scheduled_probe,
         retry,
         request_timeout_seconds,
         request_timeout_streaming_seconds,
@@ -102,11 +109,15 @@ impl AppState {
         if cur.config.keys != next.keys {
             self.key_pool.reconcile(&next.keys).await;
         }
+        if cur.config.scheduled_probe != next.scheduled_probe || cur.config.keys != next.keys {
+            self.runtime.probe_changed.send_replace(());
+            self.runtime.probes.write().await.clear();
+        }
         let proxy = cur.proxy.reconfigured(&next);
         cur.config = next;
         cur.proxy = Arc::new(proxy);
         cur.version += 1;
-        cur.changed = chrono::Utc::now().timestamp();
+        cur.changed = time::OffsetDateTime::now_utc().unix_timestamp();
         metrics::record_reload("applied");
         tracing::info!(version = cur.version, "配置更新已应用");
         Ok(())

@@ -1,5 +1,5 @@
 //! Directory discovery and bounded, opt-in compatibility probes. Never forward user prompts.
-mod probe;
+pub(crate) mod probe;
 use crate::Config;
 use reqwest::StatusCode;
 use serde_json::{json, Value};
@@ -45,6 +45,7 @@ pub struct Options {
     pub checks: Vec<String>,
     pub max_requests: Option<usize>,
     pub timeout: Option<u32>,
+    pub reasoning_effort: Option<String>,
     pub key_index: usize,
     pub json: bool,
 }
@@ -117,6 +118,7 @@ pub async fn run(c: &Config, opts: &Options) -> bool {
         }
     }
     let client = reqwest::Client::builder()
+        .retry(reqwest::retry::never())
         .tcp_keepalive(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -154,7 +156,15 @@ pub async fn run(c: &Config, opts: &Options) -> bool {
                 json!({"result":"unknown","skipped":if stop_key{"key_unavailable"}else{"model_unavailable"}})
             } else {
                 sent += 1;
-                let row = probe::one(&client, c, opts, target, check).await;
+                let row = probe::one(
+                    &client,
+                    &c.base_url,
+                    &c.keys[opts.key_index],
+                    opts,
+                    target,
+                    check,
+                )
+                .await;
                 let result = row["result"].as_str().unwrap();
                 ok &= result == "ok";
                 stop_key = row["retry_after"].as_bool() == Some(true)
@@ -188,7 +198,7 @@ pub async fn run(c: &Config, opts: &Options) -> bool {
     if opts.json {
         println!(
             "{}",
-            json!({"timestamp":chrono::Utc::now().to_rfc3339(),"catalog_models":catalog.as_ref().map(HashSet::len),"planned_requests":planned,"sent_requests":sent,"results":results,"ok":ok})
+            json!({"timestamp":time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),"catalog_models":catalog.as_ref().map(HashSet::len),"planned_requests":planned,"sent_requests":sent,"results":results,"ok":ok})
         );
     }
     ok

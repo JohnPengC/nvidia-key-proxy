@@ -95,7 +95,7 @@ impl Window {
                 s.stream.add(d);
                 *s.outcomes.entry(outcome).or_default() += 1;
                 if outcome == "completed" {
-                    s.last_done = Some(chrono::Utc::now().timestamp());
+                    s.last_done = Some(time::OffsetDateTime::now_utc().unix_timestamp());
                 }
             }
             Event::Degraded => s.state = Some("degraded"),
@@ -103,8 +103,10 @@ impl Window {
         }
     }
     fn summary(&self) -> Value {
+        let mut trend = Vec::new();
         let mut total = Slice::default();
         for s in &self.0 {
+            trend.push(json!({"tick":s.tick, "headers_ms":s.headers.json()["p50_ms"],"text_ms":s.text.json()["p50_ms"],"failed":s.failed_before_headers}));
             total.headers.merge(&s.headers);
             total.text.merge(&s.text);
             total.tool.merge(&s.tool);
@@ -125,7 +127,7 @@ impl Window {
         let suggested = headers["p95_ms"]
             .as_u64()
             .map(|ms| (ms * 12).div_ceil(10000).max(1));
-        json!({"headers":headers,"tool":total.tool.json(),"text":total.text.json(),"stream":total.stream.json(),
+        json!({"trend":trend,"headers":headers,"tool":total.tool.json(),"text":total.text.json(),"stream":total.stream.json(),
             "suggested_header_seconds":suggested,"attempts":attempts,"http_ok":total.http_ok,
             "switches":total.switches,"sse":total.outcomes,"last_done":total.last_done,
             "state":total.state.unwrap_or("unknown")})
@@ -159,11 +161,15 @@ impl History {
     }
     pub fn summary(&self, model: &str) -> Value {
         let mut models = self.models.lock().unwrap();
-        let Some(w) = models.get_mut(model) else {
-            return Window::default().summary();
+        let tick = self.start.elapsed().as_secs() / 5;
+        let mut summary = if let Some(w) = models.get_mut(model) {
+            w.prune(tick);
+            w.summary()
+        } else {
+            Window::default().summary()
         };
-        w.prune(self.start.elapsed().as_secs() / 5);
-        w.summary()
+        summary["tick"] = json!(tick);
+        summary
     }
 }
 

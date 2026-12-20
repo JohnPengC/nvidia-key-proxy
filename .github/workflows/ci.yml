@@ -1,5 +1,9 @@
 name: Rust CI
-on: [push, pull_request]
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
 permissions:
   contents: read
 jobs:
@@ -8,16 +12,18 @@ jobs:
     env:
       FAILURE_LOG_DISABLE: "1"
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          components: rustfmt,clippy
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+      - run: rustup default stable
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
       - run: cargo build --release --locked
       - name: Check public docs and run the offline walkthrough
         run: |
+          node --check src/dashboard/app.js
           python3 scripts/check_docs.py
           python3 scripts/demo.py
           python3 scripts/poke_413.py
@@ -25,4 +31,4 @@ jobs:
       - name: Check release CLI against a local model catalog
         run: cargo test --release --locked --test reliability config_check_groups_aliases_and_reports_retirement
       - name: Exercise model switching and live configuration
-        run: cargo test --release --locked --test operations
+        run: cargo test --release --locked --test operations --test compatibility

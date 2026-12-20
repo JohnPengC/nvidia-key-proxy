@@ -465,7 +465,7 @@ pub(crate) fn record_reload(outcome: &str) {
 }
 pub(crate) fn sample() -> [u64; 4] {
     [
-        chrono::Utc::now().timestamp() as u64,
+        time::OffsetDateTime::now_utc().unix_timestamp() as u64,
         request_count().get() as u64,
         request_error().get() as u64,
         failovers().get() as u64,

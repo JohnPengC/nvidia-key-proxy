@@ -71,7 +71,40 @@ function pool(keys){
   });
 }
 let selectedModel='', models={};
-const reasonName={header_timeout:'响应头超时',degraded:'降级',retired:'退役',retired_cache:'退役缓存',circuit_open:'熔断',capacity:'容量不足',gateway_timeout:'上游超时',bad_gateway:'网关错误',upstream_error:'上游错误'};
+const reasonName={slow_disconnect:'长等待后断连',slow_model:'慢模型暂避',header_timeout:'响应头超时',degraded:'降级',retired:'退役',retired_cache:'退役缓存',circuit_open:'熔断',capacity:'容量不足',gateway_timeout:'上游超时',bad_gateway:'网关错误',upstream_error:'上游错误'};
+function latencyChart(m, latency) {
+  const root=$('trend');
+  root.replaceChildren();
+  const points=m.trend || [];
+  const peak=Math.max(1,...points.flatMap(p=>[p.headers_ms||0,p.text_ms||0]));
+  const minutes=points.length?Math.max(1,Math.ceil((m.tick-points[0].tick)/12)):10;
+  const x=p=>390-(m.tick-p.tick)*340/(minutes*12);
+  const y=v=>94-80*v/peak;
+  for(const v of [0,peak/2,peak]){
+    svg(root,'line',{x1:50,x2:390,y1:y(v),y2:y(v),stroke:'#dfe9e4'});
+    svg(root,'text',{x:44,y:y(v)+4,'text-anchor':'end'},latency(v));
+  }
+  for(const [pos,label] of [[50,minutes+' 分钟前'],[220,minutes*30+' 秒前'],[390,'现在']]){
+    svg(root,'text',{x:pos,y:114,'text-anchor':pos===50?'start':pos===390?'end':'middle'},label);
+  }
+  if(!points.length)svg(root,'text',{x:220,y:48,'text-anchor':'middle'},'暂无样本');
+  for(const [field,color,label] of [['headers_ms','#168065','响应头'],['text_ms','#4269c8','正文']]){
+    let prev;
+    for(const p of points){
+      if(p[field]==null)continue;
+      if(prev && prev.tick+1===p.tick){
+        svg(root,'line',{x1:x(prev),y1:y(prev[field]),x2:x(p),y2:y(p[field]),stroke:color,'stroke-width':2});
+      }
+      const dot=svg(root,'circle',{cx:x(p),cy:y(p[field]),r:3,fill:color});
+      svg(dot,'title',{},(m.tick-p.tick)*5+' 秒前 · '+label+' '+latency(p[field]));
+      prev=p;
+    }
+  }
+  for(const p of points.filter(p=>p.failed)){
+    const dot=svg(root,'circle',{cx:x(p),cy:94,r:3,fill:'#ce5041'});
+    svg(dot,'title',{},(m.tick-p.tick)*5+' 秒前 · 未收到响应头 '+p.failed+' 次');
+  }
+}
 function renderDetail(){
   const m=models[selectedModel];
   if(!m){$('detail').close();return;}
@@ -81,6 +114,12 @@ function renderDetail(){
   const grid=$('distribution');
   grid.replaceChildren();
   const latency=ms=>ms==null?'—':ms>=1000?+(ms/1000).toFixed(2)+' s':ms+' ms';
+  latencyChart(m,latency);
+  const p=m.probe;
+  const results={ok:'通过',busy:'并发已满',quota_wait:'额度不足',retired_cache:'已退役',no_available_keys:'暂无可用密钥',unexpected_text:'正文不符合预期',timeout:'超时',network_error:'连接失败',unconfirmed:'未确认结束',rate_limited:'限流'};
+  const summary=p ? clock(p.at)+' · '+(results[p.result]||p.result)+' · 响应头 '+latency(p.headers_ms)+' · 正文 '+latency(p.first_text_ms)
+      : m.probe_interval_seconds ? '等待首次采样' : '未开启';
+  set('probeSummary','定时体检 · '+summary);
   const row=values=>values.forEach(value=>{
     const item=document.createElement('span');item.textContent=value;grid.append(item);
   });
@@ -113,6 +152,7 @@ function routes(items) {
   set('routeCount','点击模型查看延迟 · '+items.length+' 个主模型 · '+items.filter(m=>m.fallbacks.length).length+' 条备用链');
   const alerts=[];
   for(const [name,health] of Object.entries(models)){
+    if(health.slow_remaining_seconds) alerts.push(name+' · 慢模型暂避，'+health.slow_remaining_seconds+' 秒后可重试');
     if(!['retired','degraded'].includes(health.state))continue;
     const affected=items.filter(m=>m.model===name||m.fallbacks.includes(name)).flatMap(m=>m.aliases.length?m.aliases:[m.model]);
     alerts.push(name+(health.state==='retired'?' 已退役，缓存剩余 '+health.retired_seconds+' 秒':' 最近报告降级')+(affected.length?' · 相关路由 '+[...new Set(affected)].join('、'):''));
@@ -121,7 +161,7 @@ function routes(items) {
   set('alerts',alerts.join('\n'));
   for(const m of items){
     const health=models[m.model];
-    const state=({retired:'退役 '+m.retired_seconds+' 秒',degraded:'降级',responding:'有响应'})[health?.state]||'待观察';
+    const state=health?.slow_remaining_seconds?'暂避 '+health.slow_remaining_seconds+' 秒':({retired:'退役 '+m.retired_seconds+' 秒',degraded:'降级',responding:'有响应'})[health?.state]||'待观察';
     const tr=rows.insertRow();
     [m.aliases,m.model,m.fallbacks.join(' → ') || '未配置',m.limit||'不限',state].forEach((value,i)=>{
       const cell=tr.insertCell();
@@ -137,7 +177,8 @@ function routes(items) {
       for(const name of value){
         const badge=document.createElement('span');
         badge.className='tag';
-        badge.textContent=name;
+        const windowSec=m.alias_timeouts?.[name];
+        badge.textContent=name+(windowSec==null?'':windowSec?' · '+windowSec+'s':' · 关闭别名时限');
         box.append(badge);
       }
     });

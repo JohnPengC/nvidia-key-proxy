@@ -90,3 +90,9 @@ footer{padding:20px 2px 28px;gap:8px}
 .distribution span:nth-child(-n+4){font-size:12px;color:var(--gray)}
 #advice{color:var(--green)}
 @media(max-width:480px){#detail{padding:16px}#routeCount{font-size:11px}#alerts{padding:10px 17px}}
+#trend{display:block;width:100%;margin:6px 0 12px;font:10px system-ui;fill:#587269}
+.trendLegend{display:flex;gap:6px 14px;flex-wrap:wrap;align-items:center;font-size:12px}
+.trendLegend span:before{content:"";display:inline-block;border-radius:50%;width:8px;height:8px;background:#168065;margin-right:4px}
+.trendLegend span:nth-of-type(2):before{background:#4269c8}
+.trendLegend span:nth-of-type(3):before{background:#ce5041}
+#probeSummary{border-top:1px solid var(--line);padding-top:8px}

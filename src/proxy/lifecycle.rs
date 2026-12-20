@@ -2,13 +2,14 @@
 use crate::key_pool::KeyStateHandle;
 
 use futures_util::StreamExt;
+use http_body_util::BodyExt;
 use std::time::{Duration, Instant};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
 use tokio::sync::Notify;
-use warp::hyper::Body;
+use warp::Reply;
 
 pub(super) struct InFlightGuard(pub KeyStateHandle);
 
@@ -116,14 +117,15 @@ impl Drop for ConcurrencyGuard {
 
 /// 首次响应后不再重放。流结束、读失败、超时或下游取消都会释放两个 guard。
 pub(super) fn guard_body(
-    body: Body,
+    response: warp::reply::Response,
     key: InFlightGuard,
     slot: ConcurrencyGuard,
     idle: Option<Duration>,
     start: Instant,
-) -> Body {
+) -> warp::reply::Response {
+    let (parts, body) = response.into_parts();
     let state = (
-        body,
+        body.into_data_stream(),
         key,
         slot,
         StreamTimer {
@@ -131,7 +133,7 @@ pub(super) fn guard_body(
             outcome: "cancelled",
         },
     );
-    Body::wrap_stream(futures_util::stream::try_unfold(
+    let guarded = warp::reply::stream(futures_util::stream::try_unfold(
         state,
         move |(mut body, key, slot, timer)| async move {
             let item = if let Some(limit) = idle {
@@ -160,7 +162,8 @@ pub(super) fn guard_body(
                 }
             }
         },
-    ))
+    ));
+    warp::reply::Response::from_parts(parts, guarded.into_response().into_body())
 }
 
 struct StreamTimer {

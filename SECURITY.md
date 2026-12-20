@@ -1,8 +1,8 @@
 # 安全说明 / Security
 
-**请勿在公开 Issue 或 PR 发布凭据、配置全文、请求正文、日志或未修复问题的利用细节。** 如果仓库的 Security 页面提供 “Report a vulnerability”，请使用[私密漏洞报告](https://docs.github.com/en/enterprise-cloud%40latest/code-security/how-tos/report-and-fix-vulnerabilities/report-privately)。若未启用，请在公开 Issue 仅询问维护者的私下联系方式。
+**请勿在公开 Issue 或 PR 发布凭据、配置全文、请求正文、日志或未修复问题的利用细节。** 请通过 [GitHub 私密漏洞报告](https://github.com/JohnPengC/nvidia-key-proxy/security/advisories/new)联系维护者。请说明影响范围、版本及使用模拟凭据的最小复现步骤。
 
-Please report sensitive issues through GitHub's private reporting option when available. Otherwise, open an issue asking for a private contact without disclosing sensitive details. Include the affected version, impact, and a minimal reproduction with dummy credentials in your private report.
+Use [private vulnerability reporting](https://github.com/JohnPengC/nvidia-key-proxy/security/advisories/new) for sensitive issues. Include the version, impact and a minimal reproduction with dummy credentials. Do not publish credentials, logs or unpatched vulnerability details in an issue.
 
 ## 部署前
 

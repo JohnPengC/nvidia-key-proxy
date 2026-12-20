@@ -17,6 +17,8 @@
 
 ## 快速开始
 
+如果已经取得对应平台的压缩包，请按[二进制快速开始](docs/binary.md)校验并启动。下面介绍从源码构建。
+
 安装 [Rust 稳定版和 Cargo](https://rustup.rs/)。下面的命令使用 Bash 或 Zsh，在项目根目录执行。首次构建需要下载依赖。
 
 ```bash
@@ -65,6 +67,7 @@ curl -i http://127.0.0.1:18888/v1/chat/completions \
 
    [model_aliases]
    "my-chat" = "z-ai/glm-5.3-flash"
+   "qwen-fast" = "qwen/qwen4-35b-a3b"
    ```
 
 3. 检查配置并启动。若目录检查显示 `missing`，请先更换目标。目录中存在模型不代表当前账号能成功推理。
@@ -90,14 +93,16 @@ curl -i http://127.0.0.1:18888/v1/chat/completions \
 |---|---|
 | 接口类型 | OpenAI Chat Completions |
 | SDK Base URL | `http://127.0.0.1:8888/v1`，若客户端自动补 `/v1` 则只填主机和端口 |
-| Model | `my-chat`，模型列表没有显示时手工填写 |
+| Model | `my-chat` 优先使用 GLM，`qwen-fast` 直接使用 Qwen。列表没有别名时手工填写 |
 | API Key | 默认本机模式可填 `local`，启用鉴权后填代理的 `auth.bearer_token`。NVIDIA 密钥只交给代理 |
 
 服务端 `base_url` 不带 `/v1`。完整示例和 Python 接入方法见[使用指南](docs/README.zh-CN.md)。
 
 ## 启用备用模型
 
-先确认主备模型都能处理应用需要的上下文、工具和图片。在文件末尾添加下表，或取消示例表的注释。表中的键和值都使用真实上游 ID。
+示例配置提供两个独立入口。日常任务用 `my-chat`，短问答或补全可直接指定 `qwen-fast`，跳过 GLM 的等待。别名仅决定请求发往哪个模型，不保证响应时间。
+
+自动切换默认关闭。先确认主备模型都能处理应用需要的上下文、工具和图片。在文件末尾添加下表，或取消示例表的注释。表中的键和值都使用真实上游 ID。
 
 ```toml
 [model_fallbacks]
@@ -107,6 +112,13 @@ curl -i http://127.0.0.1:18888/v1/chat/completions \
 如果某个备用模型只适合文本，可以在 [`model_capabilities`](docs/reference.md#模型故障转移与热加载) 中为它设置 `tools = false` 和 `images = false`。携带对应输入的请求会跳过该目标，不消耗重试次数。未声明的能力仍会尝试。
 
 别名、主备列表、能力声明、密钥清单、并发和超时等设置支持热加载，通常 1～2 秒生效。无效变更保留旧版本。监听地址、鉴权和上游地址变更需要重启。满足切换条件、有兼容目标且还有重试预算时，代理可以切换模型，切换可能产生额外用量。详见[触发条件与超时](docs/reference.md#模型故障转移与热加载)。
+
+### 主力模型经常要等很久怎么办
+
+- 偶尔赶时间，客户端直接填 `qwen-fast`。
+- 希望保留 GLM 优先，可在已启用备用链的配置中为不同别名设置等待窗口。例如短问答等 30 秒，复杂任务沿用 180 秒。这个时限只管响应头。
+- 如果主模型反复变慢，可以启用[慢模型暂避与自动恢复](docs/reference.md#慢模型暂避与自动恢复)。没有兼容备用时仍使用原模型。
+- 在面板点击模型名查看响应头和正文的延迟趋势。[定时体检](docs/reference.md#定时体检)会发送真实推理，默认关闭。
 
 ## 检查路由和模型能力
 
@@ -122,7 +134,7 @@ curl -i http://127.0.0.1:18888/v1/chat/completions \
 ./target/release/nvidia-key-proxy --check-config --probe --model my-chat --checks stream,tools --max-probe-requests 2 --json
 ```
 
-更多示例见 [JSON Schema、长上下文及结果解读](docs/nvidia-roadmap.md)。若多把密钥共用额度，可以按需启用[总限速和分组限速](docs/reference.md#共享限速)。
+排查慢响应时可[分别测量响应头、首段推理和正文](docs/nvidia-roadmap.md#诊断首段正文延迟)。更多示例见 [JSON Schema、长上下文及结果解读](docs/nvidia-roadmap.md)。若多把密钥共用额度，可以按需启用[总限速和分组限速](docs/reference.md#共享限速)。
 
 ## 监控与诊断
 

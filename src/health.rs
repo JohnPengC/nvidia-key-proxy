@@ -39,6 +39,8 @@ impl HealthChecker {
         ready: Arc<AtomicBool>,
     ) -> Self {
         let client = reqwest::Client::builder()
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(timeout_seconds))
             .build()
             .expect("Failed to build reqwest client");

@@ -55,29 +55,28 @@ async fn serve(
     headers: HeaderMap,
     peer: Option<SocketAddr>,
 ) -> Result<impl Reply, Rejection> {
-    use warp::hyper::Body;
     let (mime, data) = match tail.as_str() {
         "" => (
             "text/html; charset=utf-8",
-            Body::from(include_str!("dashboard/index.html")),
+            bytes::Bytes::from(include_str!("dashboard/index.html")),
         ),
         "app.css" => (
             "text/css; charset=utf-8",
-            Body::from(include_str!("dashboard/app.css")),
+            bytes::Bytes::from(include_str!("dashboard/app.css")),
         ),
         "app.js" => (
             "text/javascript; charset=utf-8",
-            Body::from(include_str!("dashboard/app.js")),
+            bytes::Bytes::from(include_str!("dashboard/app.js")),
         ),
         "logo.svg" => (
             "image/svg+xml",
-            Body::from(include_str!("dashboard/logo.svg")),
+            bytes::Bytes::from(include_str!("dashboard/logo.svg")),
         ),
         "api" => {
             authorize(&state, &headers, peer)?;
             (
                 "application/json",
-                Body::from(snapshot(&state).await.to_string()),
+                bytes::Bytes::from(snapshot(&state).await.to_string()),
             )
         }
         _ => return Err(warp::reject::not_found()),
@@ -112,7 +111,16 @@ async fn snapshot(state: &AppState) -> serde_json::Value {
     for (target, mut names) in aliases {
         names.sort_unstable();
         let remaining = current.proxy.retirement_remaining(target).await;
+        let overrides: std::collections::BTreeMap<_, _> = names
+            .iter()
+            .filter_map(|&name| {
+                cfg.alias_fallback_timeout_seconds
+                    .get(name)
+                    .map(|s| (name, s))
+            })
+            .collect();
         routes.push(json!({
+            "alias_timeouts":overrides,
             "model":target,"aliases":names,"fallbacks":cfg.model_fallbacks.get(target).map(Vec::as_slice).unwrap_or_default(),
             "retired_seconds":remaining,"limit":limits.get(target).copied().unwrap_or_default(),
         }));
@@ -134,8 +142,22 @@ async fn snapshot(state: &AppState) -> serde_json::Value {
         if retired > 0 {
             health["state"] = json!("retired");
         }
+        health["slow_remaining_seconds"] = json!(current.proxy.slow_remaining(model));
         health["retired_seconds"] = json!(retired);
         health["header_timeout_seconds"] = json!(cfg.model_header_timeout_seconds.get(model));
+        if let Some(schedule) = &cfg.scheduled_probe {
+            if schedule.models.contains(model) {
+                health["probe_interval_seconds"] = json!(schedule.interval_seconds);
+                health["probe"] = state
+                    .runtime
+                    .probes
+                    .read()
+                    .await
+                    .get(model)
+                    .cloned()
+                    .unwrap_or_default();
+            }
+        }
         models.insert(model, health);
     }
     let (active, cooling, disabled, expired) = state.key_pool.count_states().await;

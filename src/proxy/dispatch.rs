@@ -2,6 +2,7 @@
 use super::*;
 use crate::quota::Wait;
 
+#[derive(Clone)]
 pub(super) struct ModelUnavailable(pub &'static str);
 
 use crate::routing::Requirements;
@@ -14,6 +15,7 @@ pub(super) struct Request<'a> {
     pub body: Bytes,
     pub streaming: bool,
     pub model: &'a str,
+    pub alias: Option<&'a str>,
     pub summary: String,
     pub has_backup: bool,
     pub id: &'a str,
@@ -140,6 +142,7 @@ impl Proxy {
                 req.body = serde_json::to_vec(&body).expect("valid JSON").into();
                 req.summary = body_summary(&Some(body));
                 req.model = model;
+                req.alias = None;
                 switches += 1;
                 crate::metrics::failovers().inc();
                 tracing::warn!(
@@ -237,6 +240,33 @@ impl Proxy {
                 .insert(ModelUnavailable("retired_cache"));
             return Ok(gone);
         }
+        let gate = self.slow.get(req.model).filter(|_| {
+            req.has_backup
+                && req.alias.is_some()
+                && *current_attempt < self.retry_config.max_retries
+        });
+        let skip_slow = || {
+            let mut response = failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "slow_model",
+                "Primary model temporarily slow",
+                req.id,
+                None,
+            );
+            response
+                .extensions_mut()
+                .insert(ModelUnavailable("slow_model"));
+            response
+        };
+        // Reserve the recovery trial before joining the concurrency queue.
+        // Otherwise parallel requests queue behind the trial and all hit the primary.
+        let permit = match gate {
+            Some(g) => match g.enter() {
+                Some(p) => Some(p),
+                None => return Ok(skip_slow()),
+            },
+            None => None,
+        };
         let slot = {
             let wait = Duration::from_millis(self.concurrency_queue_timeout_ms);
             let queued = std::time::Instant::now();
@@ -263,6 +293,10 @@ impl Proxy {
                 }
             }
         };
+        // A different in-flight request can trigger cooldown while we wait.
+        if permit.as_ref().is_some_and(|p| !p.is_current()) {
+            return Ok(skip_slow());
+        }
         let mut tried = Vec::new();
         let mut shells = 0;
         let mut network_retried = false;
@@ -300,7 +334,7 @@ impl Proxy {
                 self.metrics.inc_retry_attempt_failure();
             }
             let result = self
-                .process_upstream_attempt(&guard.0, req, last, attempt)
+                .process_upstream_attempt(&guard.0, req, last, attempt, permit.as_ref())
                 .await;
             match result {
                 Ok(AttemptResponse::Done(resp)) => {
@@ -313,9 +347,7 @@ impl Proxy {
                     }
                     let idle =
                         (req.streaming && timeout != 0).then(|| Duration::from_secs(timeout));
-                    return Ok(
-                        resp.map(|body| lifecycle::guard_body(body, guard, slot, idle, req.start))
-                    );
+                    return Ok(lifecycle::guard_body(resp, guard, slot, idle, req.start));
                 }
                 Ok(AttemptResponse::Shell(body)) => {
                     self.network_breaker.record_success();
@@ -401,8 +433,18 @@ impl Proxy {
                 }
                 Err(AttemptError::Fatal(err)) => return Err(err),
                 Err(err) => {
+                    // A late disconnect before headers should not spend the remaining
+                    // attempt on the same slow primary. Fast transport errors still retry.
+                    let mut slow_disconnect = false;
                     let (e, category, kind, retry) = match err {
-                        AttemptError::Network(e) => {
+                        AttemptError::Network(e, elapsed) => {
+                            if let Some(p) = permit
+                                .as_ref()
+                                .filter(|p| !e.is_connect() && p.is_slow(elapsed))
+                            {
+                                p.observe(elapsed, false);
+                                slow_disconnect = true;
+                            }
                             let kind = if e.is_timeout() {
                                 "timeout"
                             } else if e.is_connect() {
@@ -437,6 +479,19 @@ impl Proxy {
                     self.metrics.inc_network_errors_total(label, kind);
                     self.network_breaker.record_error();
                     self.key_pool.mark_transient_failure(&key).await;
+                    if slow_disconnect {
+                        let mut response = failure(
+                            StatusCode::BAD_GATEWAY,
+                            "slow_disconnect",
+                            "Slow upstream disconnected before headers",
+                            req.id,
+                            None,
+                        );
+                        response
+                            .extensions_mut()
+                            .insert(ModelUnavailable("slow_disconnect"));
+                        return Ok(response);
+                    }
                     if !retry {
                         return Ok(if e.is_timeout() {
                             failure(

@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use tracing::{debug, warn};
-use warp::{self, Rejection};
+use warp::{self, Rejection, Reply};
 
 use crate::failure_log;
 use crate::key_pool::{mask_key, KeyPool, KeyStateHandle};
@@ -39,7 +39,7 @@ fn next_req_id() -> u64 {
 /// 都解析不到返回 `None`。任何已解析出的秒数至少为 1（即便 delta 为 0 或 date
 /// 恰为现在）：上游既然给了 `Retry-After`，就是想叫我们别立刻再打——把它当
 /// `0` 冷却还不如没这条头。
-fn parse_retry_after(s: &str) -> Option<u64> {
+pub(crate) fn parse_retry_after(s: &str) -> Option<u64> {
     let s = s.trim();
     if s.is_empty() {
         return None;
@@ -55,11 +55,9 @@ fn parse_retry_after(s: &str) -> Option<u64> {
         }
         return None;
     }
-    // 3) HTTP-date（IMF-fixdate / RFC 1123 / asctime）。chrono 的 rfc2822 解析
-    //    能吃 IMF-fixdate；asctime 不是合法 Retry-After 形式，忽略。
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(s) {
-        let now = chrono::Utc::now();
-        if let Ok(dur) = dt.signed_duration_since(now).to_std() {
+    // 3) Standard HTTP date, including legacy HTTP formats.
+    if let Ok(dt) = httpdate::parse_http_date(s) {
+        if let Ok(dur) = dt.duration_since(std::time::SystemTime::now()) {
             return Some((dur.as_secs_f64().ceil() as u64).max(1));
         }
         return None;
@@ -69,6 +67,8 @@ fn parse_retry_after(s: &str) -> Option<u64> {
 
 mod dispatch;
 mod lifecycle;
+mod scheduled;
+mod slow;
 use lifecycle::{ConcurrencyGuard, InFlightGuard};
 
 /// 全局网络熔断的共享状态。**进程级（跨 key）**：failure.log（2026-09-23 爆发）
@@ -114,21 +114,21 @@ impl NetworkBreaker {
         }
         self.errors.load(Ordering::Relaxed) >= self.threshold && {
             let until = self.open_until.load(Ordering::Relaxed);
-            until > 0 && until > chrono::Utc::now().timestamp()
+            until > 0 && until > time::OffsetDateTime::now_utc().unix_timestamp()
         }
     }
 
     /// 熔断打开时剩余的秒数（供 `Retry-After`）。至少 1。
     fn retry_after_secs(&self) -> u64 {
         let until = self.open_until.load(Ordering::Relaxed);
-        (until - chrono::Utc::now().timestamp()).max(0) as u64
+        (until - time::OffsetDateTime::now_utc().unix_timestamp()).max(0) as u64
     }
 
     /// 记录一次网络错误：计数 +1、刷新滚动窗口。
     fn record_error(&self) {
         self.errors.fetch_add(1, Ordering::Relaxed);
         self.open_until.store(
-            chrono::Utc::now().timestamp() + self.window_secs as i64,
+            time::OffsetDateTime::now_utc().unix_timestamp() + self.window_secs as i64,
             Ordering::Relaxed,
         );
     }
@@ -173,6 +173,7 @@ pub struct Proxy {
     /// 的名称原样转发。
     model_aliases: std::collections::HashMap<String, String>,
     routing: crate::routing::Policy,
+    slow: HashMap<String, Arc<slow::Gate>>,
     /// 冻结的白名单：允许作为 Prometheus 标签出现、而不被塌缩为 `"_unknown"`
     /// 的模型名。在构造时由 `model_aliases` 的 keys+values、
     /// `empty_shell_pre_clamp_max_tokens` 的 keys 与 `concurrency_limit_per_model`
@@ -318,7 +319,7 @@ fn is_empty_shell_failure(body: &serde_json::Value) -> bool {
 /// 单次上游尝试中可能发生的错误。
 #[derive(Debug)]
 enum AttemptError {
-    Network(reqwest::Error),
+    Network(reqwest::Error, Duration),
     BodyRead(reqwest::Error),
     /// 不可重试的 rejection，应原样返回给 client。
     Fatal(Rejection),
@@ -429,11 +430,11 @@ fn json_error(status: warp::http::StatusCode, message: &str) -> warp::reply::Res
     warp::http::Response::builder()
         .status(status)
         .header("content-type", "application/json")
-        .body(warp::hyper::Body::from(body))
+        .body(Into::into(body))
         .unwrap_or_else(|_| {
             warp::http::Response::builder()
                 .status(warp::http::StatusCode::INTERNAL_SERVER_ERROR)
-                .body(warp::hyper::Body::empty())
+                .body(Default::default())
                 .unwrap()
         })
 }
@@ -448,11 +449,11 @@ fn json_value_response(
     warp::http::Response::builder()
         .status(status)
         .header("content-type", "application/json")
-        .body(warp::hyper::Body::from(body))
+        .body(Into::into(body))
         .unwrap_or_else(|_| {
             warp::http::Response::builder()
                 .status(warp::http::StatusCode::INTERNAL_SERVER_ERROR)
-                .body(warp::hyper::Body::empty())
+                .body(Default::default())
                 .unwrap()
         })
 }
@@ -951,11 +952,11 @@ fn empty_shell_bad_gateway(
     warp::http::Response::builder()
         .status(warp::http::StatusCode::BAD_GATEWAY)
         .header("content-type", "application/json")
-        .body(warp::hyper::Body::from(bytes))
+        .body(Into::into(bytes))
         .unwrap_or_else(|_| {
             warp::http::Response::builder()
                 .status(warp::http::StatusCode::BAD_GATEWAY)
-                .body(warp::hyper::Body::empty())
+                .body(Default::default())
                 .unwrap()
         })
 }
@@ -1494,9 +1495,18 @@ impl Proxy {
             self.client.clone(),
             self.slots.clone(),
         );
+        for (model, gate) in &mut proxy.slow {
+            if let Some(old) = self.slow.get(model).filter(|old| old.rule == gate.rule) {
+                *gate = old.clone();
+            }
+        }
         proxy.retired = self.retired.clone();
         proxy.network_breaker = self.network_breaker.clone();
         proxy
+    }
+
+    pub(crate) fn slow_remaining(&self, model: &str) -> u64 {
+        self.slow.get(model).map_or(0, |g| g.remaining())
     }
 
     pub(crate) async fn retirement_remaining(&self, model: &str) -> u64 {
@@ -1510,6 +1520,8 @@ impl Proxy {
 
     pub fn new(config: &crate::Config, key_pool: Arc<KeyPool>, metrics: Arc<Metrics>) -> Self {
         let client = reqwest::Client::builder()
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
             .tcp_keepalive(Duration::from_secs(30))
             .pool_idle_timeout(Duration::from_secs(config.upstream_pool_idle_timeout_secs))
             .connect_timeout(Duration::from_secs(config.upstream_connect_timeout_secs))
@@ -1557,6 +1569,16 @@ impl Proxy {
             token_wait_ms: config.rate_limiter.token_wait_ms,
             model_aliases: config.model_aliases.clone(),
             routing: crate::routing::Policy::new(config),
+            slow: config
+                .model_fallbacks
+                .keys()
+                .filter_map(|m| {
+                    config
+                        .slow_model
+                        .clone()
+                        .map(|rule| (m.clone(), Arc::new(slow::Gate::new(rule))))
+                })
+                .collect(),
             est_costs: EstPromptCosts {
                 image_cost: config.est_image_token_cost,
                 audio_token_per_kb: config.est_audio_token_per_kb,
@@ -1659,11 +1681,11 @@ impl Proxy {
         warp::http::Response::builder()
             .status(warp::http::StatusCode::OK)
             .header("content-type", "application/json")
-            .body(warp::hyper::Body::from(body))
+            .body(Into::into(body))
             .unwrap_or_else(|_| {
                 warp::http::Response::builder()
                     .status(warp::http::StatusCode::INTERNAL_SERVER_ERROR)
-                    .body(warp::hyper::Body::empty())
+                    .body(Default::default())
                     .unwrap()
             })
     }
@@ -1878,7 +1900,7 @@ impl Proxy {
                 .status(warp::http::StatusCode::SERVICE_UNAVAILABLE)
                 .header("content-type", "application/json")
                 .header("Retry-After", retry_after.to_string())
-                .body(warp::hyper::Body::from(body))
+                .body(Into::into(body))
                 .unwrap();
             return Ok(resp);
         }
@@ -1888,7 +1910,11 @@ impl Proxy {
         // `failure_log::gen_req_id` 同风格）：纯进程计数器在进程重启后复位，r90
         // 之类短 id 会跨天碰撞（failure.log 实证：r90 在 09-08 与 09-23 各出现
         // 3 次），跨重启追重试链会串到不同请求上。
-        let client_req_id = format!("r{:x}_{}", chrono::Local::now().timestamp(), next_req_id());
+        let client_req_id = format!(
+            "r{:x}_{}",
+            time::OffsetDateTime::now_utc().unix_timestamp(),
+            next_req_id()
+        );
 
         // 一次性解析 body 以做校验与元数据提取。`body_value` 是我们即将上游转发的
         //（可能被改写过的）JSON；`body_bytes` 是由其派生的序列化字节。当客户端原始
@@ -2256,6 +2282,7 @@ impl Proxy {
             body: body_bytes,
             streaming: is_streaming,
             model: &model,
+            alias: model_lookup_source.as_deref(),
             summary: body_summary,
             has_backup: false,
             id: &client_req_id,
@@ -2290,6 +2317,7 @@ impl Proxy {
         req: &dispatch::Request<'_>,
         is_last_attempt: bool,
         attempt: u32,
+        permit: Option<&slow::Permit<'_>>,
     ) -> Result<AttemptResponse, AttemptError> {
         let (method, url, headers, request_body) = (req.method, req.url, req.headers, &req.body);
         let (is_streaming, model, body_summary, client_req_id, request_body_is_json) = (
@@ -2325,7 +2353,7 @@ impl Proxy {
         let send = req_builder.send();
         let seconds = self
             .routing
-            .timeout(model, req.has_backup && !is_last_attempt);
+            .timeout(model, req.alias, req.has_backup && !is_last_attempt);
         let resp = if seconds > 0 {
             let limit = Duration::from_secs(seconds);
             match tokio::time::timeout(limit, send).await {
@@ -2333,7 +2361,9 @@ impl Proxy {
                 Err(_) => {
                     self.metrics
                         .inc_network_errors_total(self.metrics_model(model), "model_timeout");
-                    if self.key_pool.record_model_failure(key_handle, model).await {
+                    if permit.is_none_or(|p| p.is_slow(sent.elapsed()))
+                        && self.key_pool.record_model_failure(key_handle, model).await
+                    {
                         self.metrics.inc_circuit_breaker_triggered();
                     }
                     let mut response = dispatch::failure(
@@ -2343,6 +2373,9 @@ impl Proxy {
                         client_req_id,
                         None,
                     );
+                    if let Some(p) = permit {
+                        p.observe(sent.elapsed(), false);
+                    }
                     self.metrics.models.record(label, Event::NoHeaders);
                     response
                         .extensions_mut()
@@ -2355,12 +2388,17 @@ impl Proxy {
         }
         .map_err(|err| {
             self.metrics.models.record(label, Event::NoHeaders);
-            AttemptError::Network(err)
+            AttemptError::Network(err, sent.elapsed())
         })?;
         self.metrics.models.record(
             label,
             Event::Headers(sent.elapsed(), resp.status().is_success()),
         );
+        if resp.status().is_success() {
+            if let Some(p) = permit {
+                p.observe(sent.elapsed(), true);
+            }
+        }
         crate::metrics::observe_headers(label, sent.elapsed().as_secs_f64());
 
         let status = resp.status();
@@ -2580,7 +2618,7 @@ impl Proxy {
         // 的明文体带着上游的 gzip 标记），并与流式路径共享同一套剥离规则。
         apply_forwarded_response_headers(&mut response_builder, resp_headers, true);
 
-        let body = warp::hyper::Body::from(final_body);
+        let body = Into::into(final_body);
         let mut resp = response_builder.body(body).unwrap_or_else(|_| {
             dispatch::failure(
                 StatusCode::BAD_GATEWAY,
@@ -2614,7 +2652,7 @@ impl Proxy {
         status: warp::http::StatusCode,
         client_req_id: &str,
         timing: Option<StreamTiming>,
-    ) -> Result<warp::http::Response<warp::hyper::Body>, Rejection> {
+    ) -> Result<warp::reply::Response, Rejection> {
         let upstream = resp.bytes_stream();
         // 先把上游 reqwest 错误映射为 std::io::Error，再用 CoerceSseTap 包住：把跨
         // chunk 边界拆分的 `data:` 行重拼后强转数值 `error.code` 为字符串（治愈原逐-chunk
@@ -2625,13 +2663,13 @@ impl Proxy {
                 std::io::Error::other(e.to_string())
             })
         });
-        let forwarded: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> =
+        let forwarded: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + Sync>> =
             Box::pin(CoerceSseTap {
                 inner: upstream,
                 feed_buf: Vec::new(),
                 carry: String::new(),
             });
-        let tapped: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> =
+        let tapped: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + Sync>> =
             Box::pin(UsageTap {
                 inner: forwarded,
                 metrics: self.metrics.clone(),
@@ -2649,11 +2687,11 @@ impl Proxy {
 
         let mut response_builder = warp::http::Response::builder().status(status);
         apply_forwarded_response_headers(&mut response_builder, resp_headers, false);
-        let body = warp::hyper::Body::wrap_stream(tapped);
+        let body = warp::reply::stream(tapped).into_response().into_body();
         Ok(response_builder.body(body).unwrap_or_else(|_| {
             warp::http::Response::builder()
                 .status(status)
-                .body(warp::hyper::Body::empty())
+                .body(Default::default())
                 .unwrap()
         }))
     }
@@ -2763,18 +2801,18 @@ impl Proxy {
                 std::io::Error::other(e.to_string())
             })
         });
-        let prefixed: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> = {
+        let prefixed: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + Sync>> = {
             let head = futures_util::stream::iter(vec![Ok(prefix)]);
             Box::pin(head.chain(rest_mapped))
         };
-        let pref: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> =
+        let pref: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + Sync>> =
             Box::pin(CoerceSseTap {
                 inner: prefixed,
                 feed_buf: Vec::new(),
                 carry: String::new(),
             });
 
-        let tapped: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> =
+        let tapped: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + Sync>> =
             Box::pin(UsageTap {
                 inner: pref,
                 metrics: self.metrics.clone(),
@@ -2795,11 +2833,11 @@ impl Proxy {
         // 响应现为已知长度、带缓冲前缀的流；我们略去 Content-Length（用 chunked）
         // 以保持字节忠实、而无需为前缀 + 动态剩余重算它。
         //
-        let body = warp::hyper::Body::wrap_stream(tapped);
+        let body = warp::reply::stream(tapped).into_response().into_body();
         let resp = response_builder.body(body).unwrap_or_else(|_| {
             warp::http::Response::builder()
                 .status(status)
-                .body(warp::hyper::Body::empty())
+                .body(Default::default())
                 .unwrap()
         });
         Ok(SuccessOutcome::Response(resp))
@@ -2822,7 +2860,7 @@ impl Proxy {
         body: &serde_json::Value,
         resp_headers: Vec<(String, Vec<u8>)>,
         client_req_id: &str,
-    ) -> Result<warp::http::Response<warp::hyper::Body>, Rejection> {
+    ) -> Result<warp::reply::Response, Rejection> {
         warn!(
             client_req_id = %client_req_id,
             "为空 choices 2xx body 合成占位 choice \
@@ -2867,21 +2905,19 @@ impl Proxy {
                 warp::http::HeaderValue::from_static("application/json"),
             );
         }
-        Ok(response_builder
-            .body(warp::hyper::Body::from(out))
-            .unwrap_or_else(|_| {
-                warp::http::Response::builder()
-                    .status(warp::http::StatusCode::OK)
-                    .body(warp::hyper::Body::empty())
-                    .unwrap()
-            }))
+        Ok(response_builder.body(Into::into(out)).unwrap_or_else(|_| {
+            warp::http::Response::builder()
+                .status(warp::http::StatusCode::OK)
+                .body(Default::default())
+                .unwrap()
+        }))
     }
 
     /// 在 object guard 下实践中不可达；提供以便合成 helper 能返回*某种*响应而非
     /// `unwrap`。
     fn handle_passthrough_empty_synthesize_fallback(
         &self,
-    ) -> Result<warp::http::Response<warp::hyper::Body>, Rejection> {
+    ) -> Result<warp::reply::Response, Rejection> {
         let mut response_builder =
             warp::http::Response::builder().status(warp::http::StatusCode::OK);
         if let Some(headers) = response_builder.headers_mut() {
@@ -2891,11 +2927,11 @@ impl Proxy {
             );
         }
         Ok(response_builder
-            .body(warp::hyper::Body::from(b"{}" as &[u8]))
+            .body(Into::into(b"{}" as &[u8]))
             .unwrap_or_else(|_| {
                 warp::http::Response::builder()
                     .status(warp::http::StatusCode::OK)
-                    .body(warp::hyper::Body::empty())
+                    .body(Default::default())
                     .unwrap()
             }))
     }
@@ -3026,6 +3062,9 @@ mod proxy_integration_tests {
             model_capabilities: Default::default(),
             model_fallback_timeout_seconds: 0,
             model_header_timeout_seconds: Default::default(),
+            alias_fallback_timeout_seconds: Default::default(),
+            slow_model: None,
+            scheduled_probe: None,
             allow_local_base_url: false,
             auth: AuthConfig::default(),
             inject_stream_usage: true,
@@ -3067,9 +3106,13 @@ mod proxy_integration_tests {
 
     async fn start_proxy_with_pool(config: Config) -> (SocketAddr, Arc<KeyPool>) {
         let state = crate::AppState::new(config);
-        let (addr, server) =
-            warp::serve(crate::build_routes(&state)).bind_ephemeral(([127, 0, 0, 1], 0));
-        tokio::spawn(server);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(
+            warp::serve(crate::build_routes(&state))
+                .incoming(listener)
+                .run(),
+        );
         (addr, state.key_pool)
     }
 
@@ -3147,9 +3190,10 @@ mod proxy_integration_tests {
         breaker.record_error();
         assert!(breaker.is_open());
         // 手动把截止时间拨到过去——模拟窗口到期。
-        breaker
-            .open_until
-            .store(chrono::Utc::now().timestamp() - 1, Ordering::Relaxed);
+        breaker.open_until.store(
+            time::OffsetDateTime::now_utc().unix_timestamp() - 1,
+            Ordering::Relaxed,
+        );
         assert!(
             !breaker.is_open(),
             "窗口到期后熔断应自动过期，让下一次请求重新尝试上游"
@@ -5110,7 +5154,7 @@ mod proxy_integration_tests {
         let auth = upstream_headers
             .iter()
             .find(|(k, _)| k.as_str() == "authorization")
-            .map(|(_, v)| v.iter().next().map(|h| h.as_str()).unwrap_or(""))
+            .map(|(_, v)| v.to_str().unwrap_or(""))
             .unwrap();
         assert_eq!(auth, "Bearer fake-key");
         // 白名单内的 W3C trace 头仍应转发。
@@ -5787,8 +5831,8 @@ mod usage_accounting_tests {
     #[test]
     fn parse_retry_after_http_date_relative_to_now() {
         // 未来 2 分钟的 IMF-fixdate —— delta 应在 (60, 240] 区间内（留足时钟漂移）。
-        let future = chrono::Utc::now() + chrono::Duration::seconds(120);
-        let s = future.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let future = std::time::SystemTime::now() + Duration::from_secs(120);
+        let s = httpdate::fmt_http_date(future);
         let parsed = parse_retry_after(&s).expect("HTTP-date 必须被解析");
         assert!(
             (60..=240).contains(&parsed),
@@ -5799,8 +5843,8 @@ mod usage_accounting_tests {
     #[test]
     fn parse_retry_after_past_http_date_is_none_or_tiny() {
         // 远过去的 HTTP-date：delta 为负 → None（交调用方兜底），不会给一个巨大冷却。
-        let past = chrono::Utc::now() - chrono::Duration::seconds(86_400);
-        let s = past.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
+        let past = std::time::SystemTime::now() - Duration::from_secs(86_400);
+        let s = httpdate::fmt_http_date(past);
         assert_eq!(parse_retry_after(&s), None, "过去的 HTTP-date 应返回 None");
     }
 
