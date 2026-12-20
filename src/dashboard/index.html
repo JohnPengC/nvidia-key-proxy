@@ -46,9 +46,20 @@
   </div>
   <section class="routing">
     <div class="bar"><h2>模型路由</h2><span class="muted" id="routeCount"></span></div>
-    <table><thead><tr><th>客户端别名</th><th>主模型</th><th>备用顺序</th><th>并发上限</th><th>退役缓存</th></tr></thead><tbody id="rows"></tbody></table>
+    <p id="alerts" role="status" hidden></p>
+    <table><thead><tr><th>客户端别名</th><th>主模型</th><th>备用顺序</th><th>并发上限</th><th>主模型状态</th></tr></thead><tbody id="rows"></tbody></table>
     <p id="noRoutes" hidden>暂无自定义路由</p>
   </section>
+  <dialog id="detail" aria-labelledby="detailTitle">
+    <div class="bar"><span class="kicker">最近 10 分钟 · 模型观测</span><button id="closeDetail">关闭</button></div>
+    <h2 id="detailTitle"></h2>
+    <p id="modelSummary"></p>
+    <div class="distribution" id="distribution"></div>
+    <p id="streamSummary"></p>
+    <p id="reasons"></p>
+    <p id="advice"></p>
+    <small>延迟为分桶上界。单项不足 20 条时隐藏 P95。重启后清空。</small>
+  </dialog>
   <footer class="bar"><span>累计指标自进程启动时开始统计</span><span id="sampling">每 5 秒更新</span></footer>
 </main>
 </body></html>

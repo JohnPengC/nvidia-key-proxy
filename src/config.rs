@@ -63,6 +63,8 @@ pub struct Config {
     /// 只在有备用目标和重试预算时限制等待上游响应头的时长。
     #[serde(default)]
     pub model_fallback_timeout_seconds: u64,
+    #[serde(default)]
+    pub model_header_timeout_seconds: std::collections::HashMap<String, u64>,
     /// 允许 `base_url` 指向 loopback / localhost 地址。默认关闭，
     /// 因为生产环境绝不应以 example.com/localhost 为目标；但开启它
     /// 在开发 / 集成测试时把代理指向本地 NVIDIA 兼容 mock 很方便。
@@ -614,7 +616,21 @@ impl fmt::Debug for Config {
 
 #[derive(Debug, Deserialize, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
+pub struct QuotaGroup {
+    pub key_indices: Vec<usize>,
+    pub qps: f64,
+    pub burst: u32,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct RateLimiterConfig {
+    #[serde(default)]
+    pub qps_total: f64,
+    #[serde(default = "default_burst")]
+    pub burst_total: u64,
+    #[serde(default)]
+    pub groups: std::collections::BTreeMap<String, QuotaGroup>,
     #[serde(default = "default_qps_per_key")]
     pub qps_per_key: f64,
     #[serde(default = "default_burst")]
@@ -640,6 +656,9 @@ fn default_burst() -> u64 {
 impl Default for RateLimiterConfig {
     fn default() -> Self {
         Self {
+            qps_total: 0.,
+            burst_total: default_burst(),
+            groups: Default::default(),
             qps_per_key: default_qps_per_key(),
             burst: default_burst(),
             token_wait_ms: default_token_wait_ms(),
@@ -815,6 +834,12 @@ impl Default for ObservabilityConfig {
 
 impl Config {
     pub fn load() -> Result<Self, Box<dyn std::error::Error>> {
+        Self::read_config(true)
+    }
+    pub fn load_for_preview() -> Result<Self, Box<dyn std::error::Error>> {
+        Self::read_config(false)
+    }
+    fn read_config(require_keys: bool) -> Result<Self, Box<dyn std::error::Error>> {
         // 若存在则加载 .env 文件
         let _ = dotenv();
 
@@ -830,10 +855,13 @@ impl Config {
             }
             Err(e) => return Err(format!("无法读取配置 {path:?}: {e}").into()),
         };
-        Self::from_source(&content)
+        Self::parse_config(&content, require_keys)
     }
 
     pub(crate) fn from_source(content: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::parse_config(content, true)
+    }
+    fn parse_config(content: &str, require_keys: bool) -> Result<Self, Box<dyn std::error::Error>> {
         let mut config: Config = toml::from_str(content).map_err(|e| {
             // TOML errors may contain secrets. Only report location and error class.
             let line = e.span().map_or(1, |span| {
@@ -854,20 +882,16 @@ impl Config {
         // 从环境变量覆盖（NVIDIA_*）
         Self::apply_env_overrides(&mut config);
 
-        config.validate()?;
-
-        if config.keys.is_empty() {
-            return Err(
-                "No API keys configured. Set `keys` in config.toml or NVIDIA_KEYS env var.".into(),
-            );
-        }
-
+        config.validate_inner(require_keys)?;
         Ok(config)
     }
 
     /// 在所有 override 都应用之后校验配置值。拦截那些否则会在运行时
     /// 表现为 401/404 失败的 placeholder/fake 值。
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.validate_inner(true)
+    }
+    fn validate_inner(&self, require_keys: bool) -> Result<(), Box<dyn std::error::Error>> {
         let addr = self
             .listen_addr
             .parse::<SocketAddr>()
@@ -883,6 +907,9 @@ impl Config {
                 && id.bytes().all(|b| b.is_ascii_graphic())
                 && self.model_aliases.get(id).is_none_or(|target| target == id)
         };
+        if !self.model_header_timeout_seconds.keys().all(valid_target) {
+            return Err("model_header_timeout_seconds 须使用真实模型 ID".into());
+        }
         if !self.model_capabilities.keys().all(valid_target) {
             return Err("model_capabilities 须使用真实模型 ID".into());
         }
@@ -926,7 +953,7 @@ impl Config {
         // 启动前拒绝明显的 fake/test key。日志里出现过 fake***-key /
         // dumm***_key / cursor-dummy-key 导致 401；在这里快速失败可避免
         // 在一个坏掉的 key pool 上静默运行。
-        if self.keys.is_empty() {
+        if require_keys && self.keys.is_empty() {
             return Err(
                 "No API keys configured. Set `keys` in config.toml or NVIDIA_KEYS env var.".into(),
             );
@@ -1050,6 +1077,42 @@ impl Config {
                 self.cooldown.max_seconds, self.cooldown.base_seconds
             )
             .into());
+        }
+        let rate = &self.rate_limiter;
+        if !rate.qps_total.is_finite()
+            || rate.qps_total < 0.
+            || (rate.qps_total > 0. && rate.burst_total == 0)
+            || rate.burst_total > u32::MAX.into()
+            || rate.burst > u32::MAX.into()
+        {
+            return Err("Invalid rate_limiter total rate or burst".into());
+        }
+        let mut grouped = std::collections::HashSet::new();
+        if !rate.groups.is_empty()
+            && self
+                .keys
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != self.keys.len()
+        {
+            return Err("Grouped keys must be unique".into());
+        }
+        for group in rate.groups.values() {
+            if !group.qps.is_finite()
+                || group.qps <= 0.
+                || group.burst == 0
+                || group.key_indices.is_empty()
+                || group
+                    .key_indices
+                    .iter()
+                    .any(|&i| i == 0 || (require_keys && i > self.keys.len()) || !grouped.insert(i))
+            {
+                return Err(
+                    "Quota groups require positive qps, burst and unique 1-based key_indices"
+                        .into(),
+                );
+            }
         }
         // `rate_limiter.burst == 0` 且 qps>0：桶容量 0 → 任何 `try_consume(1)` 都
         // `Err(NotEnough)`，每请求都走 `consume_with_timeout` 等到超时再返回错误。
@@ -1240,6 +1303,16 @@ impl Config {
                         .collect();
                     applied.push(key_lower.clone());
                 }
+                "rate_limiter_qps_total" => record!(Self::env_parse_into(
+                    key,
+                    &value,
+                    &mut config.rate_limiter.qps_total
+                )),
+                "rate_limiter_burst_total" => record!(Self::env_parse_into(
+                    key,
+                    &value,
+                    &mut config.rate_limiter.burst_total
+                )),
                 "rate_limiter_qps_per_key" => record!(Self::env_parse_into(
                     key,
                     &value,
@@ -1526,6 +1599,7 @@ mod config_validation_tests {
                 qps_per_key: 0.65,
                 burst: 8,
                 token_wait_ms: 200,
+                ..Default::default()
             },
             cooldown: CooldownConfig {
                 base_seconds: 60,
@@ -1549,6 +1623,7 @@ mod config_validation_tests {
             model_fallbacks: Default::default(),
             model_capabilities: Default::default(),
             model_fallback_timeout_seconds: 0,
+            model_header_timeout_seconds: Default::default(),
             allow_local_base_url: false,
             auth: AuthConfig::default(),
             inject_stream_usage: true,

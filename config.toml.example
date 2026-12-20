@@ -15,6 +15,8 @@ request_timeout_seconds = 600
 request_timeout_streaming_seconds = 0
 # 有备用目标和剩余重试预算时，可单独限制单个模型响应头的等待时间。
 # model_fallback_timeout_seconds = 180
+# 按真实模型 ID 设置独立响应头时限，最后一个候选也生效。
+# model_header_timeout_seconds = { "z-ai/glm-5.3-flash" = 180 }
 
 # 提示长度按近似 token 数计算。0 不设全局上限。请求体默认最多 32 MiB。
 request_max_prompt_tokens = 0
@@ -39,10 +41,19 @@ empty_shell_no_retry_prompt_tokens = 90000
 # retry_on_503 = true
 
 [rate_limiter]
-# 每把密钥独立限速。请按账号配额调整，0 表示关闭本地限速。
+# 每把密钥独立限速。请按账号配额调整，0 表示关闭单钥限速。
 qps_per_key = 0.65
 burst = 8
 token_wait_ms = 200
+# 总限速按进程共享，默认关闭。启用前请按实际账号额度调整。
+qps_total = 0
+burst_total = 8
+
+# 如前两把密钥共享账号，可额外限制该组。序号从 1 开始，按最终密钥列表计算。
+# [rate_limiter.groups.team]
+# key_indices = [1, 2]
+# qps = 0.5
+# burst = 2
 
 [cooldown]
 base_seconds = 60

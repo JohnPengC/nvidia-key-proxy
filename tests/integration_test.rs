@@ -22,6 +22,7 @@ fn test_config() -> Config {
             qps_per_key: 1.0,
             burst: 1,
             token_wait_ms: 0,
+            ..Default::default()
         },
         cooldown: CooldownConfig {
             base_seconds: 1,
@@ -44,6 +45,7 @@ fn test_config() -> Config {
         model_fallbacks: Default::default(),
         model_capabilities: Default::default(),
         model_fallback_timeout_seconds: 0,
+        model_header_timeout_seconds: Default::default(),
         allow_local_base_url: false,
         auth: AuthConfig::default(),
         inject_stream_usage: true,

@@ -1,0 +1,5 @@
+data: {"choices":[{"delta":{"content":"你好"}}]}
+
+data: {"error":{"code":503}}
+
+data: [DONE]

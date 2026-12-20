@@ -44,6 +44,8 @@ class LocalCatalog(http.server.BaseHTTPRequestHandler):
             return self.reply(404, {"error": {"message": "Use my-chat"}})
         answer = {"role": "assistant", "content": "Hello from the local backup."}
         if req.get("stream"):
+            if "你好" in req["messages"][0].get("content", ""):
+                answer["content"] = "你好"
             chunk = {"model": model, "choices": [{"index": 0, "delta": answer}]}
             return self.reply(200, f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n",
                               "text/event-stream")
@@ -130,6 +132,19 @@ my-chat = "demo/primary"
                 else:
                     raise RuntimeError("Proxy did not become ready")
                 verify(port, upstream, only_limit)
+                if not only_limit:
+                    preview = subprocess.check_output(
+                        [str(BINARY), "--explain-route", "my-chat", "--requires", "streaming",
+                         "--prompt-tokens", "10", "--json"], cwd=folder, env=env)
+                    if json.loads(preview)["order"] != ["demo/primary", "demo/backup"]:
+                        raise RuntimeError("Offline routing preview did not match the sample")
+                    report = subprocess.check_output(
+                        [str(BINARY), "--check-config", "--probe", "--model", "demo/backup",
+                         "--checks", "text,stream", "--max-probe-requests", "2", "--json"],
+                        cwd=folder, env=env)
+                    if json.loads(report)["sent_requests"] != 2:
+                        raise RuntimeError("Unexpected number of simulated probes")
+                    print("PASS  offline route preview · simulated text and stream probes")
                 if serve:
                     print(f"Local demo: http://127.0.0.1:{port}/dashboard  (Ctrl+C to stop)", flush=True)
                     process.wait()

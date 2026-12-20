@@ -26,7 +26,10 @@ def main():
         text = doc.read_text(encoding="utf-8")
         for block in re.findall(r"```toml\n(.*?)```", text, re.S):
             fields = tomllib.loads(block)
-            if "model_aliases" in fields and fields["model_aliases"] != sample["model_aliases"]:
+            aliases = fields.get("model_aliases", {})
+            if "demo-chat" in aliases and aliases["demo-chat"] not in fields.get("model_fallbacks", {}):
+                errors.append(f"{doc.name}: demo alias has no fallback chain")
+            if aliases and aliases not in (sample["model_aliases"], {"demo-chat": "demo/main"}):
                 errors.append(f"{doc.name}: example model aliases differ from config.toml.example")
         for link in re.findall(r"\]\(([^)\s]+)\)", text):
             url = urlsplit(link)

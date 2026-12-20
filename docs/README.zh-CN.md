@@ -14,6 +14,8 @@ export NVIDIA_CONFIG_PATH="$PWD/config.toml"
 
 第一条检查命令只查询目录。第二条按不同目标依次进行真实对话，使用第一把密钥，每个目标最多生成 128 个 token。它不会测完所有密钥，且需要实际推理额度。目录中的 `listed` 仅说明发现了模型。确认 `probe=ok` 后，再按应用需要验证中文长上下文、SSE 结束事件及工具调用参数。迁移时检查原别名的提示上限和并发设置。在面板确认配置版本更新。
 
+用 `--explain-route my-chat --requires tools,streaming` 预览候选顺序。要检测特定模型，使用 `--check-config --probe --model my-chat --checks stream,tools --max-probe-requests 2 --json`，详见[兼容性与路由验证](nvidia-roadmap.md)。
+
 ## 运行时排查
 
 | 现象 | 建议 |
@@ -22,6 +24,7 @@ export NVIDIA_CONFIG_PATH="$PWD/config.toml"
 | `retired` 或 HTTP 410 | 修改目标模型。相同目标的其他别名也受影响 |
 | `not_found_for_key`、`unauthorized` | 核查第一把密钥的账号权限和有效期 |
 | `degraded`、`rate_limited`、`timeout` | 先检查上游服务状态、等待时间及超时配置。避免立即重试整池 |
+| 429 且类型为 `shared_rate_limit` | 本地额度不足。核对总桶、分组和 `Retry-After`，无需更换密钥 |
 | 413 | 检查请求字节数和估算提示上限，尤其是工具定义或历史调用 |
 | 502、503、504 | 分别排查上游断连或空壳、排队或可用密钥不足、响应准备超时。优先遵守 Retry-After |
 | 首包慢 | 比较队列、响应头及首个正文字段的耗时，客户端首包超时应覆盖服务等待时间 |
@@ -36,9 +39,9 @@ export NVIDIA_CONFIG_PATH="$PWD/config.toml"
 | 变更 | 生效方式 |
 |---|---|
 | `keys`、`model_aliases`、`model_fallbacks`、`model_capabilities`、`model_fallback_timeout_seconds` | 自动加载 |
-| 请求及流式超时、`retry`、重试开关和退避、`rate_limiter.token_wait_ms` | 自动加载 |
+| 请求及流式超时、`model_header_timeout_seconds`、`retry`、重试开关和退避、`rate_limiter.token_wait_ms` | 自动加载 |
 | 模型并发、排队超时、输入与输出 token 上限、估算成本、空壳策略、流式 usage 注入 | 自动加载 |
-| 监听、鉴权、上游 URL 与连接池、请求体字节上限、观测设置、限流速率及桶容量、健康检查、冷却及熔断阈值 | 重启 |
+| 监听、鉴权、上游 URL 与连接池、请求体字节上限、观测设置、限流速率、分组及桶容量、健康检查、冷却及熔断阈值 | 重启 |
 
 若一次保存同时包含两类变更，面板显示需要重启，整个旧版本继续运行。撤回需重启的部分即可恢复热加载。文件被删除、无法读取、TOML 损坏或未通过校验时也会保留旧版本。不会为每次修改自动调用 NVIDIA 推理。
 
@@ -46,7 +49,7 @@ export NVIDIA_CONFIG_PATH="$PWD/config.toml"
 
 ## 面板读数
 
-进入 `/dashboard`，按需在页面输入令牌。页面不提供写配置、管理密钥或触发推理的操作。成功率按已产生 HTTP 结果的转发请求计算。平均耗时截至代理交出响应，完整生成时间请看 Prometheus 的响应体时长。路由表显示已配置的主备关系及退役缓存剩余时间，目录可用性和推理能力需另行体检。
+进入 `/dashboard`，按需在页面输入令牌。页面不提供写配置、管理密钥或触发推理的操作。成功率按已产生 HTTP 结果的转发请求计算。平均耗时截至代理交出响应，点击模型名可查看延迟和切换原因，完整传输耗时也可查看 Prometheus 的响应体时长。路由表显示已配置的主备关系及退役缓存剩余时间，目录可用性和推理能力需另行体检。
 
 配置更新结果可查 `proxy_config_reloads_total`，标签为 `applied`、`unreadable`、`invalid`、`restart_required`。切换次数查 `proxy_model_failovers_total`。工具请求在切换前已发送给主模型，重要操作应由客户端自行保证幂等。
 

@@ -1,0 +1,10 @@
+[
+  [400,{"detail":"bad field"},"invalid_request"],
+  [400,{"detail":"Model is DEGRADED"},"degraded"],
+  [404,{"detail":"Function 'sample': Not found for account 'sample'"},"not_found_for_key"],
+  [404,{"detail":"route not found"},"not_found"],
+  [410,{"detail":"end of life"},"retired"],
+  [429,{},"rate_limited"],
+  [503,{},"capacity"],
+  [504,{},"gateway_timeout"]
+]

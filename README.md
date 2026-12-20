@@ -108,9 +108,25 @@ curl -i http://127.0.0.1:18888/v1/chat/completions \
 
 别名、主备列表、能力声明、密钥清单、并发和超时等设置支持热加载，通常 1～2 秒生效。无效变更保留旧版本。监听地址、鉴权和上游地址变更需要重启。满足切换条件、有兼容目标且还有重试预算时，代理可以切换模型，切换可能产生额外用量。详见[触发条件与超时](docs/reference.md#模型故障转移与热加载)。
 
+## 检查路由和模型能力
+
+想知道携带工具的流式请求会选哪个备用模型，可以先用离线预览。只需要配置文件，不需要密钥。把提示长度换成自己的估算值。
+
+```bash
+./target/release/nvidia-key-proxy --explain-route my-chat --requires tools,streaming --prompt-tokens 12000
+```
+
+要确认当前账号能否使用模型，可以主动发起体检。下面的命令只测一个目标，最多消耗两次推理额度。结果会显示中文流式结束标记和工具调用参数是否符合预期，报告不含对话正文。
+
+```bash
+./target/release/nvidia-key-proxy --check-config --probe --model my-chat --checks stream,tools --max-probe-requests 2 --json
+```
+
+更多示例见 [JSON Schema、长上下文及结果解读](docs/nvidia-roadmap.md)。若多把密钥共用额度，可以按需启用[总限速和分组限速](docs/reference.md#共享限速)。
+
 ## 监控与诊断
 
-打开 [本机面板](http://127.0.0.1:8888/dashboard) 查看最近 10 分钟的请求趋势、可用密钥、切换次数和热加载版本。HTTP 成功率按 2xx 计算。排查回答截断时，单独查看「流式回答」里的上游错误、结束未确认和传输中断。下图为模拟流量，数据不代表 NVIDIA 性能。[查看手机布局](docs/images/mobile.png)
+打开 [本机面板](http://127.0.0.1:8888/dashboard) 查看最近 10 分钟的请求趋势、可用密钥、切换次数和热加载版本。HTTP 成功率按 2xx 计算。排查回答截断时，单独查看「流式回答」里的上游错误、结束未确认和传输中断。点击主备模型名查看[延迟分位数与切换原因](docs/images/model-health.png)。下图为模拟流量，数据不代表 NVIDIA 性能。[查看手机布局](docs/images/mobile.png)
 
 ![监控面板展示请求趋势、密钥池与主备模型路由](docs/images/dashboard.png)
 
@@ -127,5 +143,5 @@ curl -i http://127.0.0.1:18888/v1/chat/completions \
 ## 进一步了解
 
 - [配置字段、管理接口与指标](docs/reference.md) · [配置示例](config.toml.example)
-- [脚本与常见故障](docs/README.zh-CN.md) · [架构与设计评估](docs/review.md) · [同类项目对照](docs/comparison.md) · [NVIDIA 兼容性路线图](docs/nvidia-roadmap.md)
+- [脚本与常见故障](docs/README.zh-CN.md) · [架构与设计评估](docs/review.md) · [同类项目对照](docs/comparison.md) · [NVIDIA 兼容性与路由验证](docs/nvidia-roadmap.md)
 - [报告问题](https://github.com/JohnPengC/nvidia-key-proxy/issues) · [参与贡献](CONTRIBUTING.md) · [MIT License](LICENSE)

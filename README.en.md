@@ -58,12 +58,28 @@ curl -N http://127.0.0.1:8888/v1/chat/completions \
 
 Set the SDK base URL to `http://127.0.0.1:8888/v1`, model to `my-chat`, and key to `local` for the default loopback setup. With front-door authentication enabled, use the proxy bearer token instead. Keep the upstream `base_url` free of `/v1`. The Responses and Anthropic Messages APIs are unsupported.
 
+## Check a route and verify model capabilities
+
+Preview the candidate order, exclusion reasons, limits and retry budget offline. No credentials are required for this command.
+
+```bash
+./target/release/nvidia-key-proxy --explain-route my-chat --requires tools,streaming --prompt-tokens 12000
+```
+
+The next command sends up to two real requests using synthetic inputs. Select any of `text,stream,tools,json,schema,long`. The long check uses about 30,000 characters of input. Choose a key with `--key-index` (1-based) or change the 120-second deadline with `--probe-timeout-seconds`. The JSON report contains timings and token counts when available. Inconclusive checks stay unknown. No configuration is changed.
+
+```bash
+./target/release/nvidia-key-proxy --check-config --probe --model my-chat --checks stream,tools --max-probe-requests 2 --json
+```
+
 ## Operations
 
 - Open the [dashboard](http://127.0.0.1:8888/dashboard) or scrape `/metrics`. Dashboard data requires the admin token when configured, then the front-door token when enabled. Without either, access is restricted to a loopback listener and local connections.
 - To enable failover, uncomment `[model_fallbacks]` and its example in the configuration. Use actual upstream IDs. Confirm that every candidate supports your tools, inputs and context length. Retries and model switches share a single budget. The proxy does not replay streams after delivery starts.
 - Add a table such as `[model_capabilities."vendor/model"]` for a backup. Set any of `tools`, `images`, `audio`, `structured_output` or `streaming` to `false` to skip it for matching requests. Unset fields allow the attempt. This filter leaves the primary unchanged.
 - HTTP 2xx and SSE outcomes are counted separately. Check `proxy_sse_outcomes_total` for completion markers, upstream errors, unconfirmed endings and interruptions. Reducing a concurrency cap counts streams already in progress. Explicit upstream cooldowns can exceed `cooldown.max_seconds`.
+- Click a model on the dashboard for rolling 10-minute latency percentiles, stream outcomes and failover reasons. Set `model_header_timeout_seconds` by real model ID to override the header deadline, including for the final target.
+- To share a budget across keys, set `qps_total` and `burst_total` under `[rate_limiter]`. Optional named groups use 1-based key positions in the effective key list. Limits are local to the server process.
 - Save changes to aliases, keys, fallbacks, capability declarations, limits and timeouts to reload them within roughly two seconds. Invalid updates retain the last accepted configuration. Restart after changing authentication, listener or upstream address.
 - Keep credentials and logs out of Git. Enable authentication and provide TLS before sharing the service. Key state is local to one process. Separate instances cannot coordinate an account-wide budget.
 

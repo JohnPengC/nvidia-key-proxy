@@ -1,3 +1,4 @@
+use crate::quota::{Quotas, Wait};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -257,23 +258,30 @@ impl KeyStateHandle {
     /// 在截止时间前消费成功返回 `true`；截止时间到仍未成功返回 `false`。
     /// 调用方在收到 `false` 时应丢弃该 key 句柄并去获取另一个。
     pub async fn try_consume_token(&self, timeout_ms: u64) -> bool {
-        self.try_consume_for("", timeout_ms).await
+        self.try_consume_for("", timeout_ms, None).await.is_ok()
     }
 
-    pub(crate) async fn try_consume_for(&self, model: &str, timeout_ms: u64) -> bool {
+    pub(crate) async fn try_consume_for(
+        &self,
+        model: &str,
+        timeout_ms: u64,
+        quotas: Option<&std::sync::Mutex<Quotas>>,
+    ) -> Result<(), Wait> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             let wait = {
                 let state = self.inner.read().await;
                 if !state.available_for(model) {
-                    return false;
+                    return Err(Wait::Key(Duration::ZERO));
                 }
-                state.bucket.consume_or_wait(1.0).await
+                state
+                    .bucket
+                    .consume_checked(1., quotas.map(|q| (q, state.key.as_str())))
+                    .await
             };
-            // 等待时释放密钥状态锁，让其他请求的 429 和熔断能立即生效。
-            let Err(delay) = wait else { return true };
-            if !wait_for_refill(delay, deadline).await {
-                return false;
+            let Err(reason) = wait else { return Ok(()) };
+            if !wait_for_refill(reason.duration(), deadline).await {
+                return Err(reason);
             }
         }
     }
@@ -394,6 +402,15 @@ impl TokenBucket {
     }
 
     async fn consume_or_wait(&self, tokens: f64) -> Result<(), Duration> {
+        self.consume_checked(tokens, None)
+            .await
+            .map_err(Wait::duration)
+    }
+    async fn consume_checked(
+        &self,
+        tokens: f64,
+        shared: Option<(&std::sync::Mutex<Quotas>, &str)>,
+    ) -> Result<(), Wait> {
         if tokens <= 0.0 {
             return Ok(());
         }
@@ -406,13 +423,19 @@ impl TokenBucket {
             self.refill_locked(toks, last);
         }
         if st.0 >= tokens {
+            // 不跨 await，单钥检查、共享桶扣费、单钥扣费作为一次入场。
+            if let Some((quotas, key)) = shared {
+                quotas.lock().unwrap().charge(key, Instant::now())?;
+            }
             st.0 -= tokens;
             self.store_approx(st.0);
             return Ok(());
         }
         self.store_approx(st.0);
         let delay = (tokens - st.0) / self.refill_per_sec;
-        Err(Duration::try_from_secs_f64(delay).unwrap_or(Duration::MAX))
+        Err(Wait::Key(
+            Duration::try_from_secs_f64(delay).unwrap_or(Duration::MAX),
+        ))
     }
 
     /// 消费 `tokens` 个令牌，最多等待到 `deadline`。成功返回 `Ok(())`，
@@ -518,6 +541,7 @@ fn make_handle(config: &Config, key_str: &str) -> KeyStateHandle {
 }
 
 pub struct KeyPool {
+    pub(crate) quotas: Option<std::sync::Mutex<Quotas>>,
     /// key 字符串到句柄的映射
     pub(crate) inner: RwLock<HashMap<String, KeyStateHandle>>,
     config: Config,
@@ -540,6 +564,7 @@ impl KeyPool {
             inner.insert(key_str.clone(), handle);
         }
         Self {
+            quotas: Quotas::new(config),
             inner: RwLock::new(inner),
             config: config.clone(),
             metrics,
@@ -906,6 +931,9 @@ impl KeyPool {
     pub(crate) async fn reconcile(&self, keys: &[String]) {
         let wanted: std::collections::HashSet<_> = keys.iter().collect();
         let mut pool = self.inner.write().await;
+        if let Some(q) = &self.quotas {
+            q.lock().unwrap().bind(&self.config, keys);
+        }
         pool.retain(|key, _| wanted.contains(key));
         for key in keys {
             pool.entry(key.clone())
@@ -1334,6 +1362,7 @@ mod retry_state_machine_tests {
                 qps_per_key: 100.0,
                 burst: 100,
                 token_wait_ms: 0,
+                ..Default::default()
             },
             cooldown: CooldownConfig {
                 base_seconds: 1,
@@ -1357,6 +1386,7 @@ mod retry_state_machine_tests {
             model_fallbacks: Default::default(),
             model_capabilities: Default::default(),
             model_fallback_timeout_seconds: 0,
+            model_header_timeout_seconds: Default::default(),
             allow_local_base_url: false,
             auth: AuthConfig::default(),
             inject_stream_usage: true,
@@ -1646,6 +1676,7 @@ mod score_selection_tests {
                 qps_per_key: qps,
                 burst,
                 token_wait_ms: 0,
+                ..Default::default()
             },
             cooldown: CooldownConfig {
                 base_seconds: 1,
@@ -1669,6 +1700,7 @@ mod score_selection_tests {
             model_fallbacks: Default::default(),
             model_capabilities: Default::default(),
             model_fallback_timeout_seconds: 0,
+            model_header_timeout_seconds: Default::default(),
             allow_local_base_url: false,
             auth: AuthConfig::default(),
             inject_stream_usage: true,
@@ -2081,6 +2113,7 @@ mod runtime_key_tests {
                 qps_per_key: 100.0,
                 burst: 100,
                 token_wait_ms: 0,
+                ..Default::default()
             },
             cooldown: CooldownConfig {
                 base_seconds: 1,
@@ -2104,6 +2137,7 @@ mod runtime_key_tests {
             model_fallbacks: Default::default(),
             model_capabilities: Default::default(),
             model_fallback_timeout_seconds: 0,
+            model_header_timeout_seconds: Default::default(),
             allow_local_base_url: false,
             auth: AuthConfig::default(),
             inject_stream_usage: true,

@@ -70,19 +70,69 @@ function pool(keys){
     pos+=pct;
   });
 }
+let selectedModel='', models={};
+const reasonName={header_timeout:'响应头超时',degraded:'降级',retired:'退役',retired_cache:'退役缓存',circuit_open:'熔断',capacity:'容量不足',gateway_timeout:'上游超时',bad_gateway:'网关错误',upstream_error:'上游错误'};
+function renderDetail(){
+  const m=models[selectedModel];
+  if(!m){$('detail').close();return;}
+  set('detailTitle',selectedModel);
+  const rate=m.attempts?(100*m.http_ok/m.attempts).toFixed(1)+'%':'—';
+  set('modelSummary','上游尝试 '+fmt(m.attempts)+' 次 · HTTP 成功率 '+rate+' · 最近确认结束 '+(m.last_done?clock(m.last_done):'—'));
+  const grid=$('distribution');
+  grid.replaceChildren();
+  const latency=ms=>ms==null?'—':ms>=1000?+(ms/1000).toFixed(2)+' s':ms+' ms';
+  const row=values=>values.forEach(value=>{
+    const item=document.createElement('span');item.textContent=value;grid.append(item);
+  });
+  row(['延迟','样本','P50','P95']);
+  for(const [name,key] of [['响应头','headers'],['首段正文','text'],['首个工具','tool'],['整段流','stream']]){
+    const stats=m[key];
+    row([name,fmt(stats.count),latency(stats.p50_ms),latency(stats.p95_ms)]);
+  }
+  set('streamSummary','流内错误 '+fmt(m.sse.upstream_error||0)+' · 结束未确认 '+fmt(m.sse.unconfirmed||0)+' · 中断 '+fmt(m.sse.interrupted||0));
+  const reasons=Object.entries(m.switches).map(([reason,n])=>(reasonName[reason]||reason)+' '+fmt(n));
+  set('reasons','切换原因 · '+(reasons.join(' / ')||'无切换'));
+  const timeout=m.header_timeout_seconds;
+  const configured=timeout==null?'继承路由设置':timeout?timeout+' 秒':'关闭';
+  set('advice','响应头时限 · '+configured+(m.suggested_header_seconds?'。按 P95 加 20% 估算约 '+m.suggested_header_seconds+' 秒，请为备用模型预留总时限。':'。暂无足够数据给出建议。'));
+}
+$('closeDetail').onclick=()=>$('detail').close();
+function modelButton(name){
+  const button=document.createElement('button');
+  button.className='inspect';
+  button.textContent=name;
+  button.setAttribute('aria-label','查看模型详情 '+name);
+  button.onclick=()=>{selectedModel=name;renderDetail();$('detail').showModal();};
+  return button;
+}
 function routes(items) {
   const rows=$('rows');
   const headers=[...document.querySelectorAll('th')].map(e=>e.textContent);
   rows.replaceChildren();
   $('noRoutes').hidden = !!items.length;
-  set('routeCount',items.length+' 个主模型 · '+items.filter(m=>m.fallbacks.length).length+' 条备用链');
+  set('routeCount','点击模型查看延迟 · '+items.length+' 个主模型 · '+items.filter(m=>m.fallbacks.length).length+' 条备用链');
+  const alerts=[];
+  for(const [name,health] of Object.entries(models)){
+    if(!['retired','degraded'].includes(health.state))continue;
+    const affected=items.filter(m=>m.model===name||m.fallbacks.includes(name)).flatMap(m=>m.aliases.length?m.aliases:[m.model]);
+    alerts.push(name+(health.state==='retired'?' 已退役，缓存剩余 '+health.retired_seconds+' 秒':' 最近报告降级')+(affected.length?' · 相关路由 '+[...new Set(affected)].join('、'):''));
+  }
+  $('alerts').hidden=!alerts.length;
+  set('alerts',alerts.join('\n'));
   for(const m of items){
+    const health=models[m.model];
+    const state=({retired:'退役 '+m.retired_seconds+' 秒',degraded:'降级',responding:'有响应'})[health?.state]||'待观察';
     const tr=rows.insertRow();
-    [m.aliases,m.model,m.fallbacks.join(' → ') || '未配置',m.limit||'不限',m.retired_seconds?m.retired_seconds+' 秒':'无'].forEach((value,i)=>{
+    [m.aliases,m.model,m.fallbacks.join(' → ') || '未配置',m.limit||'不限',state].forEach((value,i)=>{
       const cell=tr.insertCell();
       cell.dataset.label=headers[i];
       const box=document.createElement('div');
       cell.append(box);
+      if(i===1){box.append(modelButton(m.model));return;}
+      if(i===2 && m.fallbacks.length){
+        m.fallbacks.forEach((name,j)=>{if(j)box.append(' → ');box.append(modelButton(name));});
+        return;
+      }
       if(i || !value.length) {box.textContent=i?value:'直接调用';return;}
       for(const name of value){
         const badge=document.createElement('span');
@@ -113,6 +163,8 @@ function render(data){
     set(key,fmt(s.sse[key]));
   }
   historyData=data.history;
+  models=data.models;
+  if($('detail').open)renderDetail();
   graph();pool(data.keys);routes(data.routes);
 }
 async function refresh(){

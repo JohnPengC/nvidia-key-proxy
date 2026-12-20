@@ -8,7 +8,11 @@ pub mod failure_log;
 pub mod health;
 pub mod key_pool;
 pub mod metrics;
+mod model_health;
+mod protocol;
 pub mod proxy;
+mod quota;
+pub mod routing;
 mod runtime;
 
 use std::sync::Arc;

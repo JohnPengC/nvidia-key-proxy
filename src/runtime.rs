@@ -45,6 +45,7 @@ fn compatible(old: &Config, next: &Config) -> bool {
         model_fallbacks,
         model_capabilities,
         model_fallback_timeout_seconds,
+        model_header_timeout_seconds,
         retry,
         request_timeout_seconds,
         request_timeout_streaming_seconds,

@@ -1,0 +1,9 @@
+data: {"choices":[{"delta":{"reasoning_content":"hidden"}}]}
+
+data: {"choices":[{"delta":{"content":"你好"}}]}
+
+data: {"choices":[],"usage":{"total_tokens":12}}
+
+data: [DONE]
+
+: end of fixture

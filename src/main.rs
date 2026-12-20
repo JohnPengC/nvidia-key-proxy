@@ -1,3 +1,4 @@
+mod cli;
 use std::net::SocketAddr;
 
 use tracing::{info, warn};
@@ -44,8 +45,16 @@ Usage: nvidia-key-proxy [OPTION]
   (no arguments)          Start the proxy and monitor config.toml for changes
   --validate              Check local configuration only, without network access
   --check-config          Compare configured models with the upstream catalog
-  --check-config --probe  Also send one real chat per target using the first key
-                          (up to 128 output tokens each, consumes quota)
+  --check-config --probe  Run real inference (default: text, first key, consumes quota)
+    --checks LIST         text,stream,tools,json,schema,long (long is opt-in)
+    --probe-timeout-seconds N  Per probe timeout (default 120)
+    --model NAME          Only check this model or alias
+    --key-index N         Select a key by position, starting at 1
+    --max-probe-requests N  Refuse the entire plan if it exceeds N POSTs
+  --explain-route NAME    Preview chat routing offline, no key needed
+    --requires LIST       tools,images,audio,structured_output,streaming
+    --prompt-tokens N     Test estimated input against prompt limits
+  --json                  Print a JSON report for a check or preview
   -h, --help              Show this help without loading credentials
   -V, --version           Print the package version
 
@@ -55,7 +64,6 @@ Default dashboard: http://127.0.0.1:8888/dashboard";
 #[tokio::main]
 async fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let probe = args == ["--check-config", "--probe"];
     if args == ["--help"] || args == ["-h"] {
         println!("{HELP}");
         return;
@@ -64,10 +72,10 @@ async fn main() {
         println!("nvidia-key-proxy {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    if !args.is_empty() && !probe && args != ["--validate"] && args != ["--check-config"] {
+    let Some(mode) = cli::Mode::parse(&args) else {
         eprintln!("{HELP}");
         std::process::exit(2);
-    }
+    };
     // 关闭代理环境变量，强制直连
     std::env::remove_var("ALL_PROXY");
     std::env::remove_var("all_proxy");
@@ -80,26 +88,25 @@ async fn main() {
         .with_max_level(tracing::Level::WARN)
         .with_writer(std::io::stderr)
         .finish();
-    let config = tracing::subscriber::with_default(startup, Config::load).unwrap_or_else(|e| {
+    let config = tracing::subscriber::with_default(startup, || {
+        if matches!(mode, cli::Mode::Explain { .. }) {
+            Config::load_for_preview()
+        } else {
+            Config::load()
+        }
+    })
+    .unwrap_or_else(|e| {
         eprintln!("Failed to load configuration: {}", e);
         std::process::exit(1);
     });
 
-    // 异步 tracing：guard 绑在 main 栈上活到函数末——`async fn main` return 时
-    // guard drop、后台 worker 排空尾部事件再退，不丢尾部日志。必须排在
-    // `AppState::new`（发出第一条 `info!("已加载配置")`）之前。
-    let _log_guard = init_tracing(&config);
-
-    if args == ["--validate"] {
-        println!("Configuration valid (local only).");
-        return;
-    }
-    if !args.is_empty() {
-        if !nvidia_key_proxy::catalog::check(&config, probe).await {
+    if !matches!(mode, cli::Mode::Serve) {
+        if !mode.run(&config).await {
             std::process::exit(1);
         }
         return;
     }
+    let _log_guard = init_tracing(&config);
 
     // 构建共享应用状态（不再自调 init_tracing）。
     let state = AppState::new(config);

@@ -1,59 +1,10 @@
 //! 所有推理尝试共享一个重试预算和一个截止时间。
 use super::*;
+use crate::quota::Wait;
 
-pub(super) struct ModelUnavailable;
+pub(super) struct ModelUnavailable(pub &'static str);
 
-#[derive(Default)]
-struct Requirements {
-    tools: bool,
-    images: bool,
-    audio: bool,
-    structured_output: bool,
-    streaming: bool,
-}
-
-impl Requirements {
-    fn from_body(body: &serde_json::Value) -> Self {
-        let nonempty = |v: &serde_json::Value| v.as_array().is_some_and(|a| !a.is_empty());
-        let mut needs = Self {
-            tools: nonempty(&body["tools"])
-                || nonempty(&body["functions"])
-                || !body["tool_choice"].is_null()
-                || !body["function_call"].is_null(),
-            streaming: body["stream"] == true,
-            structured_output: matches!(
-                body["response_format"]["type"].as_str(),
-                Some("json_object" | "json_schema")
-            ),
-            audio: body["modalities"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|v| v == "audio")),
-            ..Default::default()
-        };
-        for msg in body["messages"].as_array().into_iter().flatten() {
-            needs.tools |= matches!(msg["role"].as_str(), Some("tool" | "function"))
-                || nonempty(&msg["tool_calls"])
-                || !msg["function_call"].is_null();
-            needs.audio |= !msg["audio"].is_null();
-            for part in msg["content"].as_array().into_iter().flatten() {
-                match part["type"].as_str() {
-                    Some("image_url" | "input_image" | "image") => needs.images = true,
-                    Some("input_audio" | "audio_url" | "audio") => needs.audio = true,
-                    _ => {}
-                }
-            }
-        }
-        needs
-    }
-
-    fn supported_by(&self, caps: &crate::ModelCapabilities) -> bool {
-        !(self.tools && caps.tools == Some(false)
-            || self.images && caps.images == Some(false)
-            || self.audio && caps.audio == Some(false)
-            || self.structured_output && caps.structured_output == Some(false)
-            || self.streaming && caps.streaming == Some(false))
-    }
-}
+use crate::routing::Requirements;
 
 #[derive(Clone)]
 pub(super) struct Request<'a> {
@@ -149,38 +100,26 @@ impl Proxy {
         timeout: u64,
         attempts: &mut u32,
     ) -> Result<warp::reply::Response, Rejection> {
-        let backups = self
-            .model_fallbacks
-            .get(original.model)
-            .filter(|_| {
-                original.method == warp::http::Method::POST
-                    && original.url.ends_with("/v1/chat/completions")
-            })
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        // 先验证候选，避免为不可用的备用目标缩短主模型等待时间或消耗重试预算。
         let mut targets = vec![original.model];
-        if !backups.is_empty() {
+        let mut configured = false;
+        if original.method == warp::http::Method::POST
+            && original.url.ends_with("/v1/chat/completions")
+        {
             if let Some(body) = original.json.filter(|v| v.is_object()) {
-                let needs = Requirements::from_body(body);
-                let mut estimate = None;
-                for model in backups {
-                    if self
-                        .model_capabilities
-                        .get(model)
-                        .is_some_and(|caps| !needs.supported_by(caps))
-                    {
-                        continue;
+                let backups = self.routing.backups(original.model);
+                configured = !backups.is_empty();
+                if configured {
+                    let needs = Requirements::from_body(body);
+                    let mut estimate = None;
+                    for model in backups {
+                        let skip = self.routing.skip(model, &needs, || {
+                            *estimate
+                                .get_or_insert_with(|| estimate_json_prompt(body, &self.est_costs))
+                        });
+                        if skip.is_none() {
+                            targets.push(model);
+                        }
                     }
-                    let limit = self.effective_request_max_prompt_tokens(None, model);
-                    if limit > 0
-                        && estimate
-                            .get_or_insert_with(|| estimate_json_prompt(body, &self.est_costs))
-                            .is_some_and(|n| n >= limit)
-                    {
-                        continue;
-                    }
-                    targets.push(model);
                 }
             }
         }
@@ -189,7 +128,7 @@ impl Proxy {
             let mut req = original.clone();
             req.has_backup = i + 1 < targets.len();
             // 明确配置的备用全部不兼容时直接交付主模型的容量错误。
-            req.retry_capacity_on_same_model = !req.has_backup && (i > 0 || backups.is_empty());
+            req.retry_capacity_on_same_model = !req.has_backup && (i > 0 || !configured);
             if i > 0 {
                 let mut body = original.json.expect("validated fallback body").clone();
                 body["model"] = model.into();
@@ -214,23 +153,31 @@ impl Proxy {
             let headers = resp.headers_mut();
             headers.remove("x-proxy-model");
             headers.remove("x-proxy-failover");
-            if !backups.is_empty() {
+            if configured {
                 if let Ok(value) = model.parse() {
                     headers.insert("x-proxy-model", value);
                 }
                 headers.insert("x-proxy-failover", switches.into());
             }
-            if resp.extensions().get::<ModelUnavailable>().is_none()
-                || *attempts > self.retry_config.max_retries
-                || !req.has_backup
-            {
+            let Some(reason) = resp.extensions().get::<ModelUnavailable>() else {
+                return Ok(resp);
+            };
+            if *attempts > self.retry_config.max_retries || !req.has_backup {
                 return Ok(resp);
             }
+            self.metrics
+                .models
+                .record(self.metrics_model(model), Event::Switch(reason.0));
         }
         unreachable!("the final target always returns a response")
     }
 
-    async fn acquire_key(&self, model: &str, tried: &mut Vec<u64>) -> Option<InFlightGuard> {
+    async fn acquire_key(
+        &self,
+        model: &str,
+        tried: &mut Vec<u64>,
+    ) -> Result<Option<InFlightGuard>, Duration> {
+        let mut group_wait: Option<Duration> = None;
         // 只在新一轮上游尝试时允许复用旧密钥，令牌饥饿时不反复等待同一个桶。
         for switch in 0..=self.retry_config.max_key_switches {
             let selected = self.key_pool.acquire_for(model, tried).await;
@@ -238,18 +185,30 @@ impl Proxy {
                 Some(h) => h,
                 None if switch == 0 && !tried.is_empty() => {
                     tried.clear();
-                    self.key_pool.acquire_for(model, tried).await?
+                    let Some(h) = self.key_pool.acquire_for(model, tried).await else {
+                        break;
+                    };
+                    h
                 }
-                None => return None,
+                None => break,
             };
             let guard = InFlightGuard::new(handle);
             tried.push(guard.0.identity());
-            if guard.0.try_consume_for(model, self.token_wait_ms).await {
-                return Some(guard);
+            match guard
+                .0
+                .try_consume_for(model, self.token_wait_ms, self.key_pool.quotas.as_ref())
+                .await
+            {
+                Ok(()) => return Ok(Some(guard)),
+                Err(Wait::Total(d)) => return Err(d),
+                Err(Wait::Group(d)) => group_wait = Some(group_wait.map_or(d, |old| old.min(d))),
+                Err(Wait::Key(_)) => self.metrics.inc_key_switch_token_starvation(),
             }
-            self.metrics.inc_key_switch_token_starvation();
         }
-        None
+        match group_wait {
+            Some(d) => Err(d),
+            None => Ok(None),
+        }
     }
 
     async fn run_attempts(
@@ -274,7 +233,8 @@ impl Proxy {
                 req.id,
                 None,
             );
-            gone.extensions_mut().insert(ModelUnavailable);
+            gone.extensions_mut()
+                .insert(ModelUnavailable("retired_cache"));
             return Ok(gone);
         }
         let slot = {
@@ -308,7 +268,19 @@ impl Proxy {
         let mut network_retried = false;
         for attempt in *current_attempt..=self.retry_config.max_retries {
             let last = attempt == self.retry_config.max_retries;
-            let Some(guard) = self.acquire_key(req.model, &mut tried).await else {
+            let selected = match self.acquire_key(req.model, &mut tried).await {
+                Err(wait) => {
+                    return Ok(failure(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "shared_rate_limit",
+                        "Shared rate limit reached",
+                        req.id,
+                        Some(wait.as_secs_f64().ceil() as u64),
+                    ))
+                }
+                Ok(selected) => selected,
+            };
+            let Some(guard) = selected else {
                 let mut unavailable = failure(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "no_available_keys",
@@ -317,7 +289,9 @@ impl Proxy {
                     self.key_pool.retry_after(req.model).await,
                 );
                 if req.has_backup && self.key_pool.all_active_blocked_for(req.model).await {
-                    unavailable.extensions_mut().insert(ModelUnavailable);
+                    unavailable
+                        .extensions_mut()
+                        .insert(ModelUnavailable("circuit_open"));
                 }
                 return Ok(unavailable);
             };
@@ -494,44 +468,5 @@ impl Proxy {
             req.id,
             None,
         ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    #[test]
-    fn fallback_capabilities_are_selective_and_default_to_allowed() {
-        for (field, body) in [
-            (
-                "tools",
-                json!({"messages":[{"role":"tool","content":"result"}]}),
-            ),
-            (
-                "tools",
-                json!({"messages":[{"role":"assistant","tool_calls":[{}]}]}),
-            ),
-            (
-                "images",
-                json!({"messages":[{"content":[{"type":"image_url"}]}]}),
-            ),
-            (
-                "audio",
-                json!({"messages":[{"content":[{"type":"input_audio"}]}]}),
-            ),
-            ("streaming", json!({"stream":true})),
-            (
-                "structured_output",
-                json!({"response_format":{"type":"json_schema"}}),
-            ),
-        ] {
-            let needs = Requirements::from_body(&body);
-            let caps = toml::from_str(&format!("{field}=false")).unwrap();
-            assert!(!needs.supported_by(&caps), "{field}");
-            assert!(needs.supported_by(&Default::default()));
-            assert!(Requirements::from_body(&json!({"messages":[]})).supported_by(&caps));
-        }
-        assert!(toml::from_str::<crate::ModelCapabilities>("tool=false").is_err());
     }
 }

@@ -1,3 +1,4 @@
+use crate::model_health::Event;
 use bytes::Bytes;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -171,9 +172,7 @@ pub struct Proxy {
     /// 命中此处某个 key 时，代理会在转发上游前把该字段改写为映射值。未命中
     /// 的名称原样转发。
     model_aliases: std::collections::HashMap<String, String>,
-    model_fallbacks: HashMap<String, Vec<String>>,
-    model_capabilities: HashMap<String, crate::ModelCapabilities>,
-    model_fallback_timeout_seconds: u64,
+    routing: crate::routing::Policy,
     /// 冻结的白名单：允许作为 Prometheus 标签出现、而不被塌缩为 `"_unknown"`
     /// 的模型名。在构造时由 `model_aliases` 的 keys+values、
     /// `empty_shell_pre_clamp_max_tokens` 的 keys 与 `concurrency_limit_per_model`
@@ -216,15 +215,6 @@ pub struct Proxy {
     /// 高于该 prompt token 阈值时跳过空壳重试（直接外抛 502）。见
     /// Config::empty_shell_no_retry_prompt_tokens。
     empty_shell_no_retry_prompt_tokens: u64,
-    /// 估算 prompt token 数的硬上限；达到/超过时在任何上游调用前就以 413 拒绝。
-    /// 见 Config::request_max_prompt_tokens。**全局回退值**——请求的模型命中
-    /// `request_max_prompt_tokens_per_model` 时以 map 值替代（0 = 不限）。
-    /// 见 `effective_request_max_prompt_tokens`。
-    request_max_prompt_tokens: u64,
-    /// **按模型**的估算 prompt token 硬上限；命中替代全局回退值。key 可为
-    /// 别名源名或重映射后的目标名（`effective_request_max_prompt_tokens`
-    /// 做双向查找）。见 Config::request_max_prompt_tokens_per_model。
-    request_max_prompt_tokens_per_model: std::collections::HashMap<String, u64>,
     /// 估算 **多模态** 请求（image_url / input_audio 内容块）prompt 大小时用到
     /// 的、按部分类型的粗粒度 token 成本，使 413 硬上限和空壳不重试软限制不被
     /// 内联 base64（会把估算吹爆从而误拒合法请求）或仅 URL 引用（会少算）欺骗。
@@ -800,7 +790,7 @@ fn estimate_prompt_tokens(body: &bytes::Bytes, costs: &EstPromptCosts) -> Option
     estimate_json_prompt(&v, costs)
 }
 
-fn estimate_json_prompt(v: &serde_json::Value, costs: &EstPromptCosts) -> Option<u64> {
+pub(crate) fn estimate_json_prompt(v: &serde_json::Value, costs: &EstPromptCosts) -> Option<u64> {
     let messages = v.get("messages")?.as_array()?;
     let json_cost = |item: &serde_json::Value| text_token_estimate(&item.to_string());
     let tools = v.get("tools").map_or(0, json_cost);
@@ -1202,17 +1192,31 @@ enum SseOutcome {
     UpstreamError,
 }
 
+struct StreamTiming {
+    model: String,
+    start: std::time::Instant,
+    sent: std::time::Instant,
+    saw_text: bool,
+    saw_tool: bool,
+}
+
 impl<S> Drop for UsageTap<S> {
     fn drop(&mut self) {
         if let Some(outcome) = &self.sse {
+            let name = match outcome {
+                SseOutcome::Interrupted => "interrupted",
+                SseOutcome::Unconfirmed => "unconfirmed",
+                SseOutcome::Completed => "completed",
+                SseOutcome::UpstreamError => "upstream_error",
+            };
             crate::metrics::sse_outcomes()
-                .with_label_values(&[match outcome {
-                    SseOutcome::Interrupted => "interrupted",
-                    SseOutcome::Unconfirmed => "unconfirmed",
-                    SseOutcome::Completed => "completed",
-                    SseOutcome::UpstreamError => "upstream_error",
-                }])
+                .with_label_values(&[name])
                 .inc();
+            if let Some(timing) = &self.timing {
+                self.metrics
+                    .models
+                    .record(&timing.model, Event::End(timing.sent.elapsed(), name));
+            }
         }
     }
 }
@@ -1251,7 +1255,7 @@ struct UsageTap<S> {
     /// 转发给客户端，故客户端字节从不被影响。
     feed_buf: Vec<u8>,
     sse: Option<SseOutcome>,
-    first_text: Option<(std::time::Instant, String)>,
+    timing: Option<StreamTiming>,
     usage: Option<Usage>,
     /// 本流上是否出现过带非空 `choices` 数组的已解析 JSON 对象？是则在流结束
     /// 时响应有真实内容，不需警告。
@@ -1310,45 +1314,46 @@ where
     /// 无 `data:` 前缀、无 SSE 框架——正是非流式 OpenAI 响应的样子，因此此处不
     /// 要求 SSE 框架。
     fn classify_json_line(&mut self, line: &str) {
-        let line = line.trim_end_matches(['\r', '\n']);
-        if self.sse.is_some()
-            && line
-                .strip_prefix("event:")
-                .is_some_and(|v| v.trim() == "error")
-        {
-            self.sse = Some(SseOutcome::UpstreamError);
-            return;
-        }
-        let json_str = match line.strip_prefix("data:") {
-            Some(rest) => rest.trim_start(),
-            None => line.trim(),
-        };
-        if json_str.is_empty() {
-            return;
-        }
-        if json_str.trim_end() == "[DONE]" {
-            if line.starts_with("data:") && matches!(self.sse, Some(SseOutcome::Interrupted)) {
-                self.sse = Some(SseOutcome::Completed);
+        use crate::protocol::{frame, Frame};
+        let v = match frame(line) {
+            Frame::Done => {
+                if matches!(self.sse, Some(SseOutcome::Interrupted)) {
+                    self.sse = Some(SseOutcome::Completed);
+                }
+                return;
             }
-            return;
-        }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) else {
-            return;
+            Frame::Error => {
+                if self.sse.is_some() {
+                    self.sse = Some(SseOutcome::UpstreamError);
+                }
+                return;
+            }
+            Frame::Json(value) => value,
+            Frame::Ignore => return,
         };
-        if self.sse.is_some() && (!v["error"].is_null() || v["type"] == "error") {
-            self.sse = Some(SseOutcome::UpstreamError);
-        }
-        if self.first_text.is_some()
-            && v["choices"].as_array().is_some_and(|choices| {
-                choices.iter().any(|ch| {
-                    ch["delta"]["content"]
+        if let Some(t) = &mut self.timing {
+            for ch in v["choices"].as_array().into_iter().flatten() {
+                if !t.saw_text
+                    && ch["delta"]["content"]
                         .as_str()
                         .is_some_and(|text| !text.is_empty())
-                })
-            })
-        {
-            if let Some((start, model)) = self.first_text.take() {
-                crate::metrics::observe_first_text(&model, start.elapsed().as_secs_f64());
+                {
+                    t.saw_text = true;
+                    crate::metrics::observe_first_text(&t.model, t.start.elapsed().as_secs_f64());
+                    self.metrics
+                        .models
+                        .record(&t.model, Event::Text(t.sent.elapsed()));
+                }
+                if !t.saw_tool
+                    && ch["delta"]["tool_calls"]
+                        .as_array()
+                        .is_some_and(|a| !a.is_empty())
+                {
+                    t.saw_tool = true;
+                    self.metrics
+                        .models
+                        .record(&t.model, Event::Tool(t.sent.elapsed()));
+                }
             }
         }
         if let Some(u) = parse_usage(&v) {
@@ -1505,6 +1510,7 @@ impl Proxy {
 
     pub fn new(config: &crate::Config, key_pool: Arc<KeyPool>, metrics: Arc<Metrics>) -> Self {
         let client = reqwest::Client::builder()
+            .tcp_keepalive(Duration::from_secs(30))
             .pool_idle_timeout(Duration::from_secs(config.upstream_pool_idle_timeout_secs))
             .connect_timeout(Duration::from_secs(config.upstream_connect_timeout_secs))
             .build()
@@ -1524,6 +1530,8 @@ impl Proxy {
             .keys()
             .chain(config.model_aliases.values())
             .chain(config.model_fallbacks.keys())
+            .chain(config.model_header_timeout_seconds.keys())
+            .chain(config.model_capabilities.keys())
             .chain(config.model_fallbacks.values().flatten())
             .chain(config.empty_shell_pre_clamp_max_tokens.keys())
             .chain(config.request_max_prompt_tokens_per_model.keys())
@@ -1548,9 +1556,7 @@ impl Proxy {
             retry_config: config.retry.clone(),
             token_wait_ms: config.rate_limiter.token_wait_ms,
             model_aliases: config.model_aliases.clone(),
-            model_fallbacks: config.model_fallbacks.clone(),
-            model_capabilities: config.model_capabilities.clone(),
-            model_fallback_timeout_seconds: config.model_fallback_timeout_seconds,
+            routing: crate::routing::Policy::new(config),
             est_costs: EstPromptCosts {
                 image_cost: config.est_image_token_cost,
                 audio_token_per_kb: config.est_audio_token_per_kb,
@@ -1571,8 +1577,6 @@ impl Proxy {
             empty_shell_retry_backoff_max_ms: config.empty_shell_retry_backoff_max_ms,
             empty_shell_pre_clamp_max_tokens: config.empty_shell_pre_clamp_max_tokens.clone(),
             empty_shell_no_retry_prompt_tokens: config.empty_shell_no_retry_prompt_tokens,
-            request_max_prompt_tokens: config.request_max_prompt_tokens,
-            request_max_prompt_tokens_per_model: config.request_max_prompt_tokens_per_model.clone(),
             retry_on_503: config.retry_on_503,
             probe_before_503_retry: config.probe_before_503_retry,
             retry_on_500: config.retry_on_500,
@@ -1605,11 +1609,7 @@ impl Proxy {
     ) -> u64 {
         // Option<u64> 嵌套：外层 None = 两处都没配 per-model 条目 → 全局回退；
         // 内层 Some(0) = 显式不限。`and_then` 塌缩后用 `unwrap_or` 保留这一区分。
-        source_model
-            .and_then(|s| self.request_max_prompt_tokens_per_model.get(s))
-            .or_else(|| self.request_max_prompt_tokens_per_model.get(target_model))
-            .copied()
-            .unwrap_or(self.request_max_prompt_tokens)
+        self.routing.limit(source_model, target_model)
     }
 
     /// 把一个（可能由客户端提供的）模型字符串塌缩为一个作为 Prometheus 维度
@@ -2320,11 +2320,14 @@ impl Proxy {
             is_streaming,
             request_body_is_json,
         );
+        let label = self.metrics_model(model);
         let sent = std::time::Instant::now();
         let send = req_builder.send();
-        let resp = if req.has_backup && !is_last_attempt && self.model_fallback_timeout_seconds > 0
-        {
-            let limit = Duration::from_secs(self.model_fallback_timeout_seconds);
+        let seconds = self
+            .routing
+            .timeout(model, req.has_backup && !is_last_attempt);
+        let resp = if seconds > 0 {
+            let limit = Duration::from_secs(seconds);
             match tokio::time::timeout(limit, send).await {
                 Ok(result) => result,
                 Err(_) => {
@@ -2340,15 +2343,25 @@ impl Proxy {
                         client_req_id,
                         None,
                     );
-                    response.extensions_mut().insert(dispatch::ModelUnavailable);
+                    self.metrics.models.record(label, Event::NoHeaders);
+                    response
+                        .extensions_mut()
+                        .insert(dispatch::ModelUnavailable("header_timeout"));
                     return Ok(AttemptResponse::Done(response));
                 }
             }
         } else {
             send.await
         }
-        .map_err(AttemptError::Network)?;
-        crate::metrics::observe_headers(self.metrics_model(model), sent.elapsed().as_secs_f64());
+        .map_err(|err| {
+            self.metrics.models.record(label, Event::NoHeaders);
+            AttemptError::Network(err)
+        })?;
+        self.metrics.models.record(
+            label,
+            Event::Headers(sent.elapsed(), resp.status().is_success()),
+        );
+        crate::metrics::observe_headers(label, sent.elapsed().as_secs_f64());
 
         let status = resp.status();
         let content_type = resp
@@ -2385,7 +2398,13 @@ impl Proxy {
                     resp_headers,
                     status,
                     client_req_id,
-                    is_sse.then(|| (req.start, self.metrics_model(model).to_owned())),
+                    is_sse.then(|| StreamTiming {
+                        model: label.to_owned(),
+                        start: req.start,
+                        sent,
+                        saw_text: false,
+                        saw_tool: false,
+                    }),
                 )
                 .await
                 .map(SuccessOutcome::Response)
@@ -2431,7 +2450,11 @@ impl Proxy {
         {
             self.metrics.inc_circuit_breaker_triggered();
         }
-        if status == StatusCode::GONE && url.ends_with("/v1/chat/completions") && !model.is_empty()
+        let classification = crate::catalog::classify(status, &body_bytes);
+        if classification == "degraded" {
+            self.metrics.models.record(label, Event::Degraded);
+        }
+        if classification == "retired" && url.ends_with("/v1/chat/completions") && !model.is_empty()
         {
             let mut retired = self.retired.lock().await;
             retired.retain(|_, at| at.elapsed() < Duration::from_secs(300));
@@ -2550,8 +2573,6 @@ impl Proxy {
         // {"error":{"code":503,...}}（数字），但 OpenAI 的 schema 与 Cursor 这类 Go
         // 客户端期望 `code` 为字符串。无条件应用到每个缓冲 body——无 `code` 字段的
         // 成功响应为 no-op。
-        let degraded = status == StatusCode::BAD_REQUEST
-            && crate::catalog::classify(status, &body_bytes) == "degraded";
         let final_body = coerce_json_body(&body_bytes);
 
         let mut response_builder = warp::http::Response::builder().status(status);
@@ -2570,12 +2591,13 @@ impl Proxy {
             )
         });
         if !resp.headers().contains_key("retry-after")
-            && (degraded
+            && (classification == "degraded"
                 || matches!(status.as_u16(), 410 | 502 | 504)
                 || (status.as_u16() == 503 && self.retry_on_503)
                 || (status.as_u16() == 500 && self.retry_on_500))
         {
-            resp.extensions_mut().insert(dispatch::ModelUnavailable);
+            resp.extensions_mut()
+                .insert(dispatch::ModelUnavailable(classification));
         }
         Ok(AttemptResponse::Done(resp))
     }
@@ -2591,7 +2613,7 @@ impl Proxy {
         resp_headers: Vec<(String, Vec<u8>)>,
         status: warp::http::StatusCode,
         client_req_id: &str,
-        first_text: Option<(std::time::Instant, String)>,
+        timing: Option<StreamTiming>,
     ) -> Result<warp::http::Response<warp::hyper::Body>, Rejection> {
         let upstream = resp.bytes_stream();
         // 先把上游 reqwest 错误映射为 std::io::Error，再用 CoerceSseTap 包住：把跨
@@ -2615,8 +2637,8 @@ impl Proxy {
                 metrics: self.metrics.clone(),
                 carry: String::new(),
                 feed_buf: Vec::new(),
-                sse: first_text.is_some().then_some(SseOutcome::Interrupted),
-                first_text,
+                sse: timing.is_some().then_some(SseOutcome::Interrupted),
+                timing,
                 usage: None,
                 saw_choices: false,
                 saw_empty_choices: false,
@@ -2759,7 +2781,7 @@ impl Proxy {
                 carry: String::new(),
                 feed_buf: Vec::new(),
                 sse: None,
-                first_text: None,
+                timing: None,
                 usage: None,
                 saw_choices: false,
                 saw_empty_choices: false,
@@ -2973,6 +2995,7 @@ mod proxy_integration_tests {
                 qps_per_key: 1000.0,
                 burst: 1000,
                 token_wait_ms: 0,
+                ..Default::default()
             },
             cooldown: CooldownConfig {
                 base_seconds: 1,
@@ -3002,6 +3025,7 @@ mod proxy_integration_tests {
             model_fallbacks: Default::default(),
             model_capabilities: Default::default(),
             model_fallback_timeout_seconds: 0,
+            model_header_timeout_seconds: Default::default(),
             allow_local_base_url: false,
             auth: AuthConfig::default(),
             inject_stream_usage: true,
@@ -5366,7 +5390,7 @@ mod usage_accounting_tests {
                 metrics: Arc::new(Metrics::new()),
                 carry: String::new(),
                 feed_buf: Vec::new(),
-                first_text: None,
+                timing: None,
                 sse: Some(SseOutcome::Interrupted),
                 usage: None,
                 saw_choices: false,
@@ -5394,7 +5418,7 @@ mod usage_accounting_tests {
             carry: String::new(),
             feed_buf: Vec::new(),
             sse: None,
-            first_text: None,
+            timing: None,
             usage: None,
             saw_choices: false,
             saw_empty_choices: false,
@@ -5433,7 +5457,7 @@ mod usage_accounting_tests {
             carry: String::new(),
             feed_buf: Vec::new(),
             sse: None,
-            first_text: None,
+            timing: None,
             usage: None,
             saw_choices: false,
             saw_empty_choices: false,
@@ -5484,7 +5508,7 @@ mod usage_accounting_tests {
             carry: String::new(),
             feed_buf: Vec::new(),
             sse: None,
-            first_text: None,
+            timing: None,
             usage: None,
             saw_choices: false,
             saw_empty_choices: false,

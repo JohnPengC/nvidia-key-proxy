@@ -254,7 +254,7 @@ pub fn network_errors_total() -> &'static CounterVec {
 
 #[derive(Clone)]
 pub struct Metrics {
-    _private: (),
+    pub(crate) models: std::sync::Arc<crate::model_health::History>,
 }
 
 impl Default for Metrics {
@@ -265,7 +265,9 @@ impl Default for Metrics {
 
 impl Metrics {
     pub fn new() -> Self {
-        Self { _private: () }
+        Self {
+            models: Default::default(),
+        }
     }
 
     pub fn inc_request(&self) {

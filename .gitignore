@@ -4,6 +4,8 @@ config.toml
 .env.*
 !.env.example
 config.local.toml
+nvidia-probe*.local.json
+demo-route.toml
 config.toml.bak
 __pycache__/
 

@@ -117,11 +117,32 @@ async fn snapshot(state: &AppState) -> serde_json::Value {
             "retired_seconds":remaining,"limit":limits.get(target).copied().unwrap_or_default(),
         }));
     }
+    let mut models = std::collections::BTreeMap::new();
+    for model in cfg
+        .model_aliases
+        .values()
+        .chain(cfg.model_fallbacks.keys())
+        .chain(cfg.model_fallbacks.values().flatten())
+        .chain(cfg.model_header_timeout_seconds.keys())
+        .chain(cfg.model_capabilities.keys())
+    {
+        if models.contains_key(model) {
+            continue;
+        }
+        let mut health = state.metrics.models.summary(model);
+        let retired = current.proxy.retirement_remaining(model).await;
+        if retired > 0 {
+            health["state"] = json!("retired");
+        }
+        health["retired_seconds"] = json!(retired);
+        health["header_timeout_seconds"] = json!(cfg.model_header_timeout_seconds.get(model));
+        models.insert(model, health);
+    }
     let (active, cooling, disabled, expired) = state.key_pool.count_states().await;
     json!({
         "ready":state.health_checker.is_ready() && active>0,
         "keys":{"active":active,"cooling":cooling,"disabled":disabled,"expired":expired,"in_flight":state.key_pool.in_flight_total().await},
         "config":{"version":current.version,"status":current.status,"changed":current.changed},
-        "routes":routes,"stats":metrics::overview(),"history":&*state.runtime.history.read().await,
+        "models":models,"routes":routes,"stats":metrics::overview(),"history":&*state.runtime.history.read().await,
     })
 }
