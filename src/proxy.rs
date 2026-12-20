@@ -1,12 +1,12 @@
 use bytes::Bytes;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::sync::OnceLock;
-use std::time::Duration;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
-use tracing::{debug, error, warn};
-use warp::{self, Rejection, Reply};
+use std::time::Duration;
+use tokio::sync::{Mutex, Semaphore};
+
+use tracing::{debug, warn};
+use warp::{self, Rejection};
 
 use crate::failure_log;
 use crate::key_pool::{mask_key, KeyPool, KeyStateHandle};
@@ -15,8 +15,8 @@ use futures_util::{Stream, StreamExt};
 use reqwest::header::{self as req_header, HeaderValue as ReqHeaderValue};
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::Mutex as StdMutex;
 use std::task::{Context, Poll};
+use warp::http::StatusCode;
 
 /// 进程级单调计数器，用于为每次失败生成 `req_id`。
 /// 单调递增、永不复位——为同一逻辑客户端请求的重试链提供稳定关联 id
@@ -66,149 +66,9 @@ fn parse_retry_after(s: &str) -> Option<u64> {
     None
 }
 
-/// 每个模型并发槽的 RAII 持有者。`Drop` 会释放 `OwnedSemaphorePermit`，
-/// *并*刷新 `proxy_concurrency_current`，使 gauge 在请求结束时下降——而不是
-/// 在下一个请求开始时才下降。
-///
-/// 该槽在每个客户端请求时获取一次（在上游尝试循环之前），并跨所有重试尝试持有；
-/// 只有最终处置会释放它。对于流式成功，guard 会被**移入响应 body 流**
-///（见 `GuardedStream`），因此槽在客户端排空完 body 后才释放，而不是在
-/// `handle_request` 返回时；否则 NVIDIA 的上游 worker 在代理释放 permit 后仍
-/// 在流式输出 token，而刚获取下一个槽的请求就会击穿该 limiter 本要防止的
-/// 每模型 worker 上限（`503 ResourceExhausted`）。
-struct ConcurrencyGuard {
-    /// 仅为持有其 `Drop`（把槽归还给信号量）。从不直接读取——
-    /// guard 的职责就是持有该 permit 的生命周期。
-    #[allow(dead_code)]
-    permit: OwnedSemaphorePermit,
-    semaphore: Arc<Semaphore>,
-    metrics: Arc<Metrics>,
-    model: String,
-}
-
-impl Drop for ConcurrencyGuard {
-    fn drop(&mut self) {
-        // `OwnedSemaphorePermit` 自身的 Drop 会释放槽；在确认要释放后再读取
-        // `available_permits`。我们无法观察自身 drop 的顺序，因此直接计算释放后的值：
-        // 当前可用数 + 1（我们归还的这个槽）。`min(limit)` 限制的是边缘情况——
-        // 即一个并发释放已经把我们恢复到满额时。
-        let post = (self.semaphore.available_permits() as i64).saturating_add(1);
-        self.metrics.set_concurrency_current(&self.model, post);
-        // `self.permit` 在此处 drop → 信号量真正获得该 permit。gauge 被设为
-        // 一个假定该释放已发生的值；并发的 acquire 会自行再次减去它，因此在
-        // 竞争下 gauge 可能瞬时多报 1。可接受：一个槽的瞬时偏差对一个用于
-        // 显示大致并发压力的 gauge 而言无伤大雅。
-    }
-}
-
-/// 用一个 `ConcurrencyGuard` 包装 pinned 流，使 guard（及其信号量 permit）
-/// 的生命周期延续到客户端仍在读取 body 之时。drop `GuardedStream` 会同时 drop
-/// 内部流和 guard。
-struct GuardedStream {
-    inner: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>,
-    /// 并发信号量槽（若本模型配置了并发上限）：流的存活期内持有。
-    _concurrency: Option<ConcurrencyGuard>,
-    /// key 的 `in_flight` 租约：流被排空/drop 时才归还，使该 key 在长流
-    /// 期间的负载对后续 `acquire` 打分可见（而非响应 headers 一到就退款）。
-    _in_flight: Option<InFlightLease>,
-}
-
-impl Stream for GuardedStream {
-    type Item = Result<Bytes, std::io::Error>;
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.inner.as_mut().poll_next(cx)
-    }
-}
-
-/// key 的 `in_flight` 计数器的 RAII guard。`acquire_*` 路径对每个获取到的
-/// `KeyStateHandle` 恰好 bump 一次 `in_flight`；`handle_request` 重试循环里
-/// 过去每个显式返回路径都要手工调用 `key_handle.dec_in_flight()`——但当 warp
-/// 在 `await` 中途 drop handler future（客户端断连）时，那些 `match result` 分支
-/// 根本不会执行，`in_flight` 因此泄漏 +1，永久压低该 key 的获取分数
-///（`in_flight * IN_FLIGHT_PENALTY`），直到进程重启。
-///
-/// `InFlightGuard` 通过持有该 handle 并在 `Drop` 中恰好 decrement 一次来修复
-/// 此问题——除非 `release()`/`swap()` 已经做过。显式 `dec` 位置会提前调用
-/// `release()`，使该 key 的分数能立即看到退款（而非等到帧拆解）；`swap()` 支持
-/// 重试切换（`key_handle = next.clone()`）位置。幂等——调用两次 `release()`、
-/// 或 `release()` 后再 `Drop` 都是安全的。
-///
-/// token 饥饿探针循环（在 guard 生命周期之上，仍使用裸 `KeyStateHandle`）未改动：
-/// 那些候选尚未被包装，且自身已一对一平衡 inc/dec。
-struct InFlightGuard {
-    handle: KeyStateHandle,
-    /// 与所有 `lease()` 副本共享的"已释放"标志：lease 被移入流式响应 body
-    /// （使 `in_flight` 覆盖到客户端排空该 key 的流为止），guard 本身在
-    /// `handle_request` 帧结束 drop——两者中先到的那个执行真正的 dec，另一个
-    /// 看到 flag 已置位而跳过。恰好一次 dec，无论生命周期谁更长。
-    released: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl InFlightGuard {
-    /// 包装一个刚获取的 handle。该 handle 已被 `acquire_excluding` 做过
-    /// `inc_in_flight`——guard 承担恰好一次匹配 `dec` 的职责。
-    fn new(handle: KeyStateHandle) -> Self {
-        Self {
-            handle,
-            released: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        }
-    }
-
-    /// 幂等地 decrement `in_flight`。可多次调用，且 `Drop`/lease 跟在后面也
-    /// 安全——只有第一次 swap 成功才真正 decrement。
-    fn release(&mut self) {
-        if !self.released.swap(true, Ordering::AcqRel) {
-            self.handle.dec_in_flight();
-        }
-    }
-
-    /// 生成一个可安全 `Send` 进响应 body 流的租约：与 guard 共享 released 标志。
-    /// 流式响应用它把该 key 的 `in_flight` 计数延长到客户端排空流为止——key 在
-    /// 长流期间的负载对后续打分可见，而不是 headers 一到就退款。
-    fn lease(&self) -> InFlightLease {
-        InFlightLease {
-            handle: self.handle.clone(),
-            released: self.released.clone(),
-        }
-    }
-
-    /// 借用被包装的 handle，用于 `key().await` 日志 key 提取、ptr-hash 身份
-    /// 等。（`process_upstream_attempt` 接收 `&KeyStateHandle`，因此该 guard
-    /// 对它透明。）
-    fn handle(&self) -> &KeyStateHandle {
-        &self.handle
-    }
-
-    /// 把被包装的 handle 切换为 `new`：释放旧的（提前退款，让旧 key 的分数在
-    /// 下一轮获取前恢复），然后取走 `new` 的所有权（它已被 `acquire_retry_key`
-    /// `inc_in_flight`），并用一个全新的 `released` 标志，使稍后的
-    /// `release()` / `Drop` 恰好 decrement 一次*新* handle。
-    fn swap(&mut self, new: KeyStateHandle) {
-        self.release();
-        self.handle = new;
-        self.released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    }
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        self.release();
-    }
-}
-
-/// `InFlightGuard` 的可移入流副本，见 `InFlightGuard::lease`。
-struct InFlightLease {
-    handle: KeyStateHandle,
-    released: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl Drop for InFlightLease {
-    fn drop(&mut self) {
-        if !self.released.swap(true, Ordering::AcqRel) {
-            self.handle.dec_in_flight();
-        }
-    }
-}
+mod dispatch;
+mod lifecycle;
+use lifecycle::{ConcurrencyGuard, InFlightGuard};
 
 /// 全局网络熔断的共享状态。**进程级（跨 key）**：failure.log（2026-09-23 爆发）
 /// 里 25 个 key 全部出现过同样的 connect timeout、且同一时段其他请求成功——
@@ -311,6 +171,8 @@ pub struct Proxy {
     /// 命中此处某个 key 时，代理会在转发上游前把该字段改写为映射值。未命中
     /// 的名称原样转发。
     model_aliases: std::collections::HashMap<String, String>,
+    model_fallbacks: HashMap<String, Vec<String>>,
+    model_fallback_timeout_seconds: u64,
     /// 冻结的白名单：允许作为 Prometheus 标签出现、而不被塌缩为 `"_unknown"`
     /// 的模型名。在构造时由 `model_aliases` 的 keys+values、
     /// `empty_shell_pre_clamp_max_tokens` 的 keys 与 `concurrency_limit_per_model`
@@ -367,10 +229,7 @@ pub struct Proxy {
     /// 内联 base64（会把估算吹爆从而误拒合法请求）或仅 URL 引用（会少算）欺骗。
     /// 派生自 `Config::est_*` 字段。见 `EstPromptCosts`。
     est_costs: EstPromptCosts,
-    /// 连续空壳 / 504 / 503 响应的断路器阈值。
-    circuit_breaker_threshold: u32,
-    /// 断路器是否按 (key, model) 对跟踪失败。
-    circuit_breaker_per_model: bool,
+
     /// 是否在 503 Service Unavailable（NVIDIA Worker 本地请求上限达到）时重试。
     /// 启用后，503 响应会用指数退避在另一个 key 上重试（与 401 重试共用同一
     /// 重试预算）。
@@ -384,7 +243,8 @@ pub struct Proxy {
     /// 校验用 max_tokens 上限。请求中 max_tokens 大于此值时该字段被丢弃。
     max_tokens_max: u64,
     /// 每模型最大并发上游请求数。
-    concurrency_limit_per_model: std::collections::HashMap<String, u32>,
+    slots: Arc<HashMap<String, Arc<Semaphore>>>,
+    retired: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     /// 等待一个并发信号量槽的最长时间（毫秒）。
     concurrency_queue_timeout_ms: u64,
     /// 重试抖动（毫秒）。加到指数退避之上。
@@ -394,21 +254,14 @@ pub struct Proxy {
     network_breaker: std::sync::Arc<NetworkBreaker>,
 }
 
-/// 单次上游尝试的结果。`Retry` 仅用于不带 `Retry-After` 头且调用方仍有重试
-/// 预算时的 401。
+/// 单次尝试只返回结果，由 dispatch 统一决定下一次尝试与退避。
 enum AttemptResponse {
     Done(warp::reply::Response),
     Retry,
+    Shell(serde_json::Value),
 }
 
-/// 2xx 非 SSE ChatCompletions 响应在 empty-choices peek 之后的处置。`Response`
-/// 是正常透传（当 body 本身就有空的 `choices` + 真实 `usage` 时为合成的占位，
-/// 或零所有权透传）。`ShellFailure` 是 NVIDIA 的"空壳"软失败：`choices:[]`、
-/// `usage` 为 NONE、`id` 为空——没有真正的推理发生。调用方
-///（`process_upstream_attempt`）决定是否用 clamp 后的 `max_tokens` 重试一次
-///（见 `Config::retry_on_empty_shell`），还是外抛 502——而不是外抛那个让
-/// Claude Code 的 `/compact` 打印 "summarization produced empty response" 的、
-/// 具有误导性的空内容占位。
+/// 普通响应可交给客户端，空壳则交回调度循环处理。
 enum SuccessOutcome {
     Response(warp::reply::Response),
     /// 上游返回了一个空壳软失败。携带解析后的 body，使调用方在自己选择不（或
@@ -475,7 +328,6 @@ fn is_empty_shell_failure(body: &serde_json::Value) -> bool {
 #[derive(Debug)]
 enum AttemptError {
     Network(reqwest::Error),
-    Timeout,
     BodyRead(reqwest::Error),
     /// 不可重试的 rejection，应原样返回给 client。
     Fatal(Rejection),
@@ -661,8 +513,7 @@ fn body_summary(parsed_body: &Option<serde_json::Value>) -> String {
 
 /// 当某个上游 2xx ChatCompletions 响应被识别为 NVIDIA 空壳软失败
 ///（`choices:[]`、`usage:null`、空 `id`——没有真正推理发生）时，emit 一条
-/// 结构化 `failure.log` 记录。该记录携带足够证据，使根因可在 failure.log 内
-/// 直接定位、无需再探 NVIDIA：
+/// 结构化 `failure.log` 记录。开启 FAILURE_LOG_INCLUDE_DETAILS=1 时才附带下列详情。
 ///   * `body_excerpt` —— 完整的上游响应 body（很小，封顶 2048）。其中
 ///     `usage:null` 与 `usage:{...}` 之别正是区分空壳与合法零 token 压缩响应
 ///     的 tell。
@@ -673,7 +524,7 @@ fn body_summary(parsed_body: &Option<serde_json::Value>) -> String {
 ///     重试原因），以及当调用方提供时的每尝试上游 elapsed-ms。
 ///
 /// 请求 messages 永不全量记录（其内可能含大段对话）；只记粗略 token 估算 +
-/// 首/末 message 的预览。
+/// 工具数量。
 ///
 /// `category` 区分首次尝试的空壳与重试空壳，便于 jq group-by 区分两者。
 /// `retry_attempt` 是产生本空壳的尝试索引（0 → 原始请求），`retry_reason`
@@ -730,7 +581,7 @@ fn write_empty_shell_failure_log(
 ///（`/compact` 上的首要嫌疑）、`stream`、`messages` 数、一个粗略 prompt-token
 /// 估算（Σ content chars / 4——粗，但足以发现 context-window 溢出）、
 /// `temperature` / `top_p` / `reasoning_effort`，以及任何 `tools` / `tool_choice`。
-/// 不可解析时原样返回请求。永不记录全文 message——此处只有标量 / 预览维度。
+/// 无法解析时只记录分类，不保留消息内容。
 fn request_body_fingerprint(body: &bytes::Bytes) -> String {
     let Ok(s) = std::str::from_utf8(body) else {
         return "<unparseable request body>".to_string();
@@ -741,10 +592,19 @@ fn request_body_fingerprint(body: &bytes::Bytes) -> String {
 
     let scalar = |field: &str| match v.get(field) {
         None => "<absent>".to_string(),
-        Some(other) => other.to_string(),
+        Some(value) if value.is_number() || value.is_boolean() => value.to_string(),
+        Some(serde_json::Value::String(s))
+            if matches!(
+                s.as_str(),
+                "low" | "medium" | "high" | "auto" | "required" | "none"
+            ) =>
+        {
+            serde_json::Value::String(s.clone()).to_string()
+        }
+        Some(_) => "<present>".to_owned(),
     };
 
-    // messages 数量 + 粗略 prompt-token 估算 + 首/末 role 预览。
+    // messages 数量和粗略 prompt-token 估算。
     let messages = v.get("messages").and_then(|m| m.as_array());
     let n = messages.map(|a| a.len()).unwrap_or(0);
     // system/tool 文本也计入 prompt；无论何种 role 都汇总每条 message 的 content
@@ -753,75 +613,29 @@ fn request_body_fingerprint(body: &bytes::Bytes) -> String {
     // 使多模态 `content` 数组不会把其 base64 图像/音频按原始字符计，那样会相对
     // guard 的判定吹爆（内联 base64）或少算（仅 URL）。默认成本与静态辅助一致。
     let costs = EstPromptCosts::default_costs();
-    let est_tokens: u64 = messages
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| m.get("content"))
-                .map(|c| message_content_tokens(c, &costs))
-                .sum()
-        })
-        .unwrap_or(0);
+    let est_tokens = estimate_json_prompt(&v, &costs).unwrap_or(0);
 
-    // 首/末 message content 的预览。纯字符串则如前显示前 120 字符。对多模态
-    // `content` *数组*，我们**不** dump 序列化 JSON（单张内联 base64 图像就是
-    // 上万字符的 base64 噪声），而是打印一个紧凑的 part census：按块类型计数 +
-    // 前导文本片段，有封顶。
-    let prev = |idx: usize| -> Option<String> {
-        let arr = messages?;
-        let m = arr.get(idx)?;
-        let role = m
-            .get("role")
-            .and_then(|r| r.as_str())
-            .unwrap_or("?")
-            .to_string();
-        let preview = match m.get("content") {
-            Some(serde_json::Value::String(s)) => {
-                let c = s.chars().take(120).collect::<String>();
-                format!("content[..120]={c:?}")
-            }
-            Some(serde_json::Value::Array(parts)) => {
-                let mut text = 0u64;
-                let mut image = 0u64;
-                let mut audio = 0u64;
-                let mut other = 0u64;
-                let mut first_text: Option<String> = None;
-                for p in parts {
-                    let ty = p.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                    match ty {
-                        "text" => {
-                            text += 1;
-                            if first_text.is_none() {
-                                first_text = p
-                                    .get("text")
-                                    .and_then(|t| t.as_str())
-                                    .map(|s| s.chars().take(60).collect());
-                            }
-                        }
-                        "image_url" => image += 1,
-                        "input_audio" => audio += 1,
-                        _ => other += 1,
-                    }
-                }
-                let snippet = first_text
-                    .map(|t| format!(" text[..60]={t:?}"))
-                    .unwrap_or_default();
-                format!(
-                    "content[parts={} (text={text}+image={image}+audio={audio}+other={other}){snippet}]",
-                    parts.len()
-                )
-            }
-            Some(other) => {
-                // 非字符串、非数组的标量——短，预览安全。
-                let c = other.to_string().chars().take(120).collect::<String>();
-                format!("content[..120]={c:?}")
-            }
-            None => "content=<absent>".to_string(),
-        };
-        Some(format!("role={role} {preview}"))
-    };
-    let first = prev(0).unwrap_or_else(|| "<none>".to_string());
-    let last = prev(n.saturating_sub(1)).unwrap_or_else(|| "<none>".to_string());
-
+    // 只保留结构统计，日志和错误体都不复制用户文本或媒体。
+    let mut counts = [0usize; 4];
+    for part in messages
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["content"].as_array())
+        .flatten()
+    {
+        counts[match part["type"].as_str() {
+            Some("text") => 0,
+            Some("image_url") => 1,
+            Some("input_audio") => 2,
+            _ => 3,
+        }] += 1;
+    }
+    let [text, image, audio, other] = counts;
+    let role = messages
+        .and_then(|m| m.first())
+        .and_then(|m| m["role"].as_str())
+        .filter(|r| matches!(*r, "user" | "system" | "developer" | "assistant" | "tool"))
+        .unwrap_or("unknown");
     let tools_n = v
         .get("tools")
         .and_then(|t| t.as_array())
@@ -831,7 +645,7 @@ fn request_body_fingerprint(body: &bytes::Bytes) -> String {
 
     format!(
         "max_tokens={} stream={} messages={} est_prompt_tokens=~{} temperature={} top_p={} \
-         reasoning_effort={} tools={} tool_choice={} first=[{first}] last=[{last}]",
+         reasoning_effort={} tools={} tool_choice={} role={role} text={text} image={image} audio={audio} other={other}",
         scalar("max_tokens"),
         scalar("stream"),
         n,
@@ -982,13 +796,20 @@ fn message_content_tokens(content: &serde_json::Value, costs: &EstPromptCosts) -
 /// `EstPromptCosts::default_costs()`，因为它是一个无法访问 config 的自由函数。
 fn estimate_prompt_tokens(body: &bytes::Bytes, costs: &EstPromptCosts) -> Option<u64> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let arr = v.get("messages").and_then(|m| m.as_array())?;
-    let est: u64 = arr
-        .iter()
-        .filter_map(|m| m.get("content"))
-        .map(|c| message_content_tokens(c, costs))
-        .sum();
-    Some(est)
+    estimate_json_prompt(&v, costs)
+}
+
+fn estimate_json_prompt(v: &serde_json::Value, costs: &EstPromptCosts) -> Option<u64> {
+    let messages = v.get("messages")?.as_array()?;
+    let json_cost = |item: &serde_json::Value| text_token_estimate(&item.to_string());
+    let tools = v.get("tools").map_or(0, json_cost);
+    Some(messages.iter().fold(tools, |total, m| {
+        let content = m
+            .get("content")
+            .map_or(0, |c| message_content_tokens(c, costs));
+        let calls = m.get("tool_calls").map_or(0, json_cost);
+        total.saturating_add(content).saturating_add(calls)
+    }))
 }
 
 /// NVIDIA 空壳响应 body 的紧凑指纹——确认它是空壳（相对于合法零 token 完成）
@@ -1098,7 +919,7 @@ fn empty_shell_bad_gateway(
             });
             let d = format!(
                 "upstream empty-shell 2xx (choices:[], usage:null — no inference ran); \
-                 retried once with max_tokens={m} (attempt={attempt}) and failed ({outcome}); \
+                 retried with max_tokens={m} (attempt={attempt}) and failed ({outcome}); \
                  client_req_id={client_req_id}"
             );
             (j, d)
@@ -1404,6 +1225,7 @@ struct UsageTap<S> {
     /// 一次 feed。这仅用于 metric / 诊断恢复——`poll_next` 仍把原始 chunk 逐字
     /// 转发给客户端，故客户端字节从不被影响。
     feed_buf: Vec<u8>,
+    first_text: Option<(std::time::Instant, String)>,
     usage: Option<Usage>,
     /// 本流上是否出现过带非空 `choices` 数组的已解析 JSON 对象？是则在流结束
     /// 时响应有真实内容，不需警告。
@@ -1477,6 +1299,19 @@ where
         let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) else {
             return;
         };
+        if self.first_text.is_some()
+            && v["choices"].as_array().is_some_and(|choices| {
+                choices.iter().any(|ch| {
+                    ch["delta"]["content"]
+                        .as_str()
+                        .is_some_and(|text| !text.is_empty())
+                })
+            })
+        {
+            if let Some((start, model)) = self.first_text.take() {
+                crate::metrics::observe_first_text(&model, start.elapsed().as_secs_f64());
+            }
+        }
         if let Some(u) = parse_usage(&v) {
             self.usage = Some(u);
         }
@@ -1604,105 +1439,99 @@ fn apply_forwarded_response_headers(
 }
 
 impl Proxy {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        base_url: String,
-        key_pool: Arc<KeyPool>,
-        metrics: Arc<Metrics>,
-        request_timeout_secs: u64,
-        request_timeout_streaming_secs: u64,
-        retry_config: crate::config::RetryConfig,
-        token_wait_ms: u64,
-        model_aliases: std::collections::HashMap<String, String>,
-        inject_stream_usage: bool,
-        synthesize_empty_choices: bool,
-        retry_on_empty_shell: bool,
-        empty_shell_retry_max_tokens: u64,
-        empty_shell_retry_attempts: u32,
-        empty_shell_probe_before_retry: bool,
-        empty_shell_retry_backoff_base_ms: u64,
-        empty_shell_retry_backoff_max_ms: u64,
-        empty_shell_pre_clamp_max_tokens: std::collections::HashMap<String, u64>,
-        empty_shell_no_retry_prompt_tokens: u64,
-        request_max_prompt_tokens: u64,
-        request_max_prompt_tokens_per_model: std::collections::HashMap<String, u64>,
-        est_costs: EstPromptCosts,
-        circuit_breaker_threshold: u32,
-        circuit_breaker_per_model: bool,
-        retry_on_503: bool,
-        probe_before_503_retry: bool,
-        retry_on_500: bool,
-        max_tokens_max: u64,
-        concurrency_limit_per_model: std::collections::HashMap<String, u32>,
-        concurrency_queue_timeout_ms: u64,
-        upstream_connect_timeout_secs: u64,
-        upstream_pool_idle_timeout_secs: u64,
-        retry_jitter_ms: u64,
-        network_breaker_threshold: u64,
-        network_breaker_window_secs: u64,
-    ) -> Self {
+    pub(crate) fn reconfigured(&self, old: &crate::Config, next: &crate::Config) -> Self {
+        let mut proxy = Self::new(next, self.key_pool.clone(), self.metrics.clone());
+        proxy.client = self.client.clone();
+        proxy.retired = self.retired.clone();
+        proxy.network_breaker = self.network_breaker.clone();
+        let old_limits = old.model_limits().expect("valid running config");
+        for (model, target) in Arc::make_mut(&mut proxy.slots) {
+            if old_limits.get(model).copied() == Some(target.available_permits() as u32) {
+                if let Some(current) = self.slots.get(model) {
+                    *target = current.clone();
+                }
+            }
+        }
+        proxy
+    }
+
+    pub(crate) async fn retirement_remaining(&self, model: &str) -> u64 {
+        self.retired
+            .lock()
+            .await
+            .get(model)
+            .map(|t| 300u64.saturating_sub(t.elapsed().as_secs()))
+            .unwrap_or(0)
+    }
+
+    pub fn new(config: &crate::Config, key_pool: Arc<KeyPool>, metrics: Arc<Metrics>) -> Self {
         let client = reqwest::Client::builder()
-            .pool_idle_timeout(Duration::from_secs(upstream_pool_idle_timeout_secs))
-            .connect_timeout(Duration::from_secs(upstream_connect_timeout_secs))
+            .pool_idle_timeout(Duration::from_secs(config.upstream_pool_idle_timeout_secs))
+            .connect_timeout(Duration::from_secs(config.upstream_connect_timeout_secs))
             .build()
             .expect("构建 reqwest 客户端失败");
-        // 为 metrics 标签基数收容而构建模型白名单：运营者在配置中显式点名的每个
-        // 模型。客户端发来、不在此集合里的 `model` 会被上报为 "_unknown"
-        //（见 metrics_model）。
-        let mut known_models: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for k in model_aliases.keys() {
-            known_models.insert(k.clone());
-        }
-        for v in model_aliases.values() {
-            known_models.insert(v.clone());
-        }
-        for k in empty_shell_pre_clamp_max_tokens.keys() {
-            known_models.insert(k.clone());
-        }
-        for k in request_max_prompt_tokens_per_model.keys() {
-            known_models.insert(k.clone());
-        }
-        for k in concurrency_limit_per_model.keys() {
-            known_models.insert(k.clone());
-        }
+        let known_models = config
+            .model_aliases
+            .keys()
+            .chain(config.model_aliases.values())
+            .chain(config.model_fallbacks.keys())
+            .chain(config.model_fallbacks.values().flatten())
+            .chain(config.empty_shell_pre_clamp_max_tokens.keys())
+            .chain(config.request_max_prompt_tokens_per_model.keys())
+            .chain(config.concurrency_limit_per_model.keys())
+            .cloned()
+            .collect();
+        let slots = config
+            .model_limits()
+            .expect("validated model limits")
+            .into_iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(name, n)| (name, Arc::new(Semaphore::new(n as usize))))
+            .collect();
         Self {
-            base_url: base_url.trim_end_matches('/').to_string(),
+            base_url: config.base_url.trim_end_matches('/').to_string(),
             key_pool,
             metrics,
             client,
-            request_timeout_secs,
-            request_timeout_streaming_secs,
-            retry_config,
-            token_wait_ms,
-            model_aliases,
             known_models,
-            models_cache: Arc::new(Mutex::new(None)),
-            inject_stream_usage,
-            synthesize_empty_choices,
-            retry_on_empty_shell,
-            empty_shell_retry_max_tokens,
-            empty_shell_retry_attempts,
-            empty_shell_probe_before_retry,
-            empty_shell_retry_backoff_base_ms,
-            empty_shell_retry_backoff_max_ms,
-            empty_shell_pre_clamp_max_tokens,
-            empty_shell_no_retry_prompt_tokens,
-            request_max_prompt_tokens,
-            request_max_prompt_tokens_per_model,
-            est_costs,
-            circuit_breaker_threshold,
-            circuit_breaker_per_model,
-            retry_on_503,
-            probe_before_503_retry,
-            retry_on_500,
-            max_tokens_max,
-            concurrency_limit_per_model,
-            concurrency_queue_timeout_ms,
-            retry_jitter_ms,
-            network_breaker: std::sync::Arc::new(NetworkBreaker::new(
-                network_breaker_threshold,
-                network_breaker_window_secs,
+            slots: Arc::new(slots),
+            retired: Default::default(),
+            models_cache: Default::default(),
+            request_timeout_secs: config.request_timeout_seconds,
+            request_timeout_streaming_secs: config.request_timeout_streaming_seconds,
+            retry_config: config.retry.clone(),
+            token_wait_ms: config.rate_limiter.token_wait_ms,
+            model_aliases: config.model_aliases.clone(),
+            model_fallbacks: config.model_fallbacks.clone(),
+            model_fallback_timeout_seconds: config.model_fallback_timeout_seconds,
+            est_costs: EstPromptCosts {
+                image_cost: config.est_image_token_cost,
+                audio_token_per_kb: config.est_audio_token_per_kb,
+                audio_token_cap: config.est_audio_token_cap,
+                unknown_part_cap: config.est_unknown_part_token_cap,
+            },
+            network_breaker: Arc::new(NetworkBreaker::new(
+                config.network_breaker_threshold,
+                config.network_breaker_window_secs,
             )),
+            inject_stream_usage: config.inject_stream_usage,
+            synthesize_empty_choices: config.synthesize_empty_choices,
+            retry_on_empty_shell: config.retry_on_empty_shell,
+            empty_shell_retry_max_tokens: config.empty_shell_retry_max_tokens,
+            empty_shell_retry_attempts: config.empty_shell_retry_attempts,
+            empty_shell_probe_before_retry: config.empty_shell_probe_before_retry,
+            empty_shell_retry_backoff_base_ms: config.empty_shell_retry_backoff_base_ms,
+            empty_shell_retry_backoff_max_ms: config.empty_shell_retry_backoff_max_ms,
+            empty_shell_pre_clamp_max_tokens: config.empty_shell_pre_clamp_max_tokens.clone(),
+            empty_shell_no_retry_prompt_tokens: config.empty_shell_no_retry_prompt_tokens,
+            request_max_prompt_tokens: config.request_max_prompt_tokens,
+            request_max_prompt_tokens_per_model: config.request_max_prompt_tokens_per_model.clone(),
+            retry_on_503: config.retry_on_503,
+            probe_before_503_retry: config.probe_before_503_retry,
+            retry_on_500: config.retry_on_500,
+            max_tokens_max: config.max_tokens_max,
+            concurrency_queue_timeout_ms: config.concurrency_queue_timeout_ms,
+            retry_jitter_ms: config.retry_jitter_ms,
         }
     }
 
@@ -1812,6 +1641,7 @@ impl Proxy {
         let result = self
             .client
             .get(format!("{}/v1/models", self.base_url))
+            .timeout(Duration::from_secs(10))
             .send()
             .await;
 
@@ -1915,10 +1745,27 @@ impl Proxy {
         headers: warp::http::HeaderMap,
         body: bytes::Bytes,
         _remote: Option<std::net::SocketAddr>,
-    ) -> Result<impl Reply, Rejection> {
+    ) -> Result<warp::reply::Response, Rejection> {
         let start = std::time::Instant::now();
         self.metrics.inc_request();
+        let result = self.forward(path, method, headers, body, start).await;
+        if result.as_ref().is_ok_and(|r| r.status().is_success()) {
+            self.metrics.inc_success();
+        } else {
+            self.metrics.inc_error();
+        }
+        self.metrics.observe_latency(start.elapsed().as_secs_f64());
+        result
+    }
 
+    async fn forward(
+        &self,
+        path: String,
+        method: warp::http::Method,
+        headers: warp::http::HeaderMap,
+        body: Bytes,
+        start: std::time::Instant,
+    ) -> Result<warp::reply::Response, Rejection> {
         // ── 显式拒绝不支持的 API 形态 ────────────────────────────────────
         //
         // NVIDIA 仅服务 OpenAI Chat Completions。它不暴露 OpenAI Responses API
@@ -1971,7 +1818,7 @@ impl Proxy {
                 errors = self.network_breaker.errors.load(Ordering::Relaxed),
                 "全局网络熔断打开；直接拒绝（不发起上游调用）"
             );
-            self.metrics.inc_error();
+
             let body = serde_json::json!({
                 "error": {
                     "message": "Upstream network unavailable (network circuit breaker open); retry later.",
@@ -1988,75 +1835,6 @@ impl Proxy {
             return Ok(resp);
         }
 
-        // ── 用 token 饥饿切换循环获取一个 key ──────────────────────────
-        let max_switches = self.retry_config.max_key_switches as usize;
-        let token_timeout = self.token_wait_ms;
-        let mut tried_key_hashes: Vec<u64> = Vec::new();
-        let mut key_handle: Option<crate::key_pool::KeyStateHandle> = None;
-        let mut switch_count: u32 = 0;
-        // 按模型并发槽，在本函数稍后 `model` 已知时获取。放这里以跨所有重试尝试
-        // 存活（每客户端请求一个槽），要么在非流式退出路径上于本帧 drop、要么移入
-        // 流式响应 body 使其生命周期延续到客户端排空 body 之时。
-        let mut concurrency_guard: Option<ConcurrencyGuard> = None;
-
-        for _attempt in 0..=max_switches {
-            // 按 score 取 top-1 获取，跳过本请求已试过的 key，使刚失败（token 饥饿）
-            // 的 key 不会被再次选中。
-            let candidate = match self.key_pool.acquire_excluding(&tried_key_hashes).await {
-                Some(k) => k,
-                None => {
-                    // 返回 SERVICE_UNAVAILABLE 前，释放此前持有 key 的 in_flight。
-                    if let Some(prev) = key_handle.take() {
-                        prev.dec_in_flight();
-                    }
-                    self.metrics.inc_error();
-                    return Err(warp::reject::custom(ServiceUnavailable {
-                        msg: "No available API keys".into(),
-                    }));
-                }
-            };
-
-            // 记录该 key，使后续重试跳过它。
-            let key_hash = candidate.identity();
-            tried_key_hashes.push(key_hash);
-
-            // 取新 handle 前 drop 任何旧的。
-            if let Some(prev) = key_handle.take() {
-                prev.dec_in_flight();
-            }
-
-            // 在截止时间前尝试消费一个 token。
-            let got_token = candidate.try_consume_token(token_timeout).await;
-            if !got_token {
-                // token 饥饿——切到另一个 key。
-                candidate.dec_in_flight();
-                self.metrics.inc_key_switch_token_starvation();
-                switch_count += 1;
-                if switch_count <= max_switches as u32 {
-                    tracing::warn!(switch = switch_count, "当前 key token 饥饿；切换到另一个");
-                }
-                continue; // 循环试下一个 key
-            }
-
-            key_handle = Some(candidate);
-            break;
-        }
-
-        let key_handle = match key_handle {
-            Some(k) => k,
-            None => {
-                self.metrics.inc_error();
-                return Err(warp::reject::custom(ServiceUnavailable {
-                    msg: "No available API keys (all tried keys were token-starved)".into(),
-                }));
-            }
-        };
-        // 把获取到的 handle 包进 `InFlightGuard`，使 `acquire_excluding` 所做的
-        // `inc_in_flight` 即便在 warp 中途 `await` drop 本 future（客户端断连）时也
-        // 恰好 decrement 一次——见上方 guard 文档。从此处起，所有显式 `dec_in_flight()`
-        // / 重试切换位置都用 `key_guard.release()` / `swap()`。
-        let mut key_guard = InFlightGuard::new(key_handle);
-
         // 为本客户端请求生成一个唯一关联 id。所有上游尝试（含重试）将共享此 id，
         // 使我们能在 failure.log 与 tracing 中追到重试链。掺入 unix 秒数（与
         // `failure_log::gen_req_id` 同风格）：纯进程计数器在进程重启后复位，r90
@@ -2071,13 +1849,6 @@ impl Proxy {
         // 求失败——这正是让那些直连 NVIDIA 能工作的 cc-switch 客户端、经过代理也无需
         // 在它们一侧改 body 的关键。
         let parsed_body: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
-        // 注意：body_summary 在此**先暂用原始 parsed_body**——下面 `body_value` 走完
-        // 规范化（max_tokens clamp、模型别名重写、`reasoning_effort`、`temperature` 校
-        // 准等）后会**重新计算一次**，使 failure.log / 日志里看到的是 NVIDIA 实际收到的
-        // 值，而非客户端原始值。保留此处临时变量仅为后续块作用域引用方便，实际写日志
-        // 用的 summary 在下面 `let body_summary = body_summary(&body_value);` 处覆盖。
-        let _body_summary_pre_normalize = body_summary(&parsed_body);
-
         // ── body 规范化（原地改写解析后的 JSON）────────────────────────────
         //
         // 对 chat-completion 风格请求，我们改写少量 cc-switch / OpenAI 风格客户端发送、
@@ -2100,7 +1871,7 @@ impl Proxy {
         //
         // 现在只有一种我们无法挽救的情况留给硬 400：chat-completion 路径上、调用方
         // 明显意图是 JSON、但顶层 body 不是对象。
-        let mut body_value: Option<serde_json::Value> = parsed_body.clone();
+        let mut body_value: Option<serde_json::Value> = parsed_body;
         let mut model_rewrite_log: Option<String> = None;
         // 原始客户端可见模型名（在任意别名重映射前）。保留它以使按模型并发上限与断路器
         // 可按客户端可见别名*源*（X）或别名*目标*（Y）之一来索引——运营者自然地按其中任
@@ -2357,7 +2128,7 @@ impl Proxy {
 
         // 转发（可能改写过的）body。尊重客户端的 `stream` 字段，使要流式产出的
         // chat-completions 客户端拿到流式 body（无 `bytes().await` 缓冲）。
-        let request_body = body_bytes.clone();
+
         let is_streaming = body_value
             .as_ref()
             .and_then(|v| v.get("stream").and_then(|s| s.as_bool()))
@@ -2385,7 +2156,10 @@ impl Proxy {
         let request_max_prompt_tokens = self
             .effective_request_max_prompt_tokens(model_lookup_source.as_deref(), model.as_str());
         if request_max_prompt_tokens > 0 {
-            if let Some(est) = estimate_prompt_tokens(&body_bytes, &self.est_costs) {
+            if let Some(est) = body_value
+                .as_ref()
+                .and_then(|v| estimate_json_prompt(v, &self.est_costs))
+            {
                 if est >= request_max_prompt_tokens {
                     warn!(
                         client_req_id = %client_req_id,
@@ -2394,7 +2168,7 @@ impl Proxy {
                         model = %model,
                         "拒绝请求：估算 prompt token 超过硬上限；客户端须压缩其上下文"
                     );
-                    self.metrics.inc_error();
+
                     self.metrics
                         .inc_prompt_rejected_total(self.metrics_model(model.as_str()), "413");
                     let err = serde_json::json!({
@@ -2427,429 +2201,20 @@ impl Proxy {
 
         debug!(client_req_id = %client_req_id, body_summary = %body_summary, "代理请求至: {} {}", method.as_str(), url);
 
-        // ---- 并发信号量（Priority 2）----
-        // 在我们试图取 key 之前，先为本模型并发上限获取一个槽。这避免压垮上游
-        // worker（如 nemotron-3-ultra 的 32-worker 上限）。
-        //
-        // 先按客户端可见源名查找（运营者自然按别名源 X 来为
-        // `concurrency_limit_per_model` 作 key），回退到重映射后的目标 Y——于是按
-        // 任一形态作 key 的上限都适用。见上文 `model_lookup_source`。
-        let cap_key: Option<String> = model_lookup_source.clone().or_else(|| Some(model.clone()));
-        let cap_lookup = cap_key
-            .as_ref()
-            .and_then(|k| self.concurrency_limit_per_model.get(k))
-            .or_else(|| self.concurrency_limit_per_model.get(&model));
-        if let Some(&limit) = cap_lookup {
-            if limit > 0 {
-                // 按模型惰性初始化信号量（用 StdMutex 做内部可变性、线程安全）
-                static SEMAPHORES: OnceLock<StdMutex<HashMap<String, Arc<Semaphore>>>> =
-                    OnceLock::new();
-                let semaphores = SEMAPHORES.get_or_init(|| StdMutex::new(HashMap::new()));
-
-                // 取或创建本模型信号量
-                let semaphore = {
-                    let mut map = semaphores.lock().unwrap();
-                    map.entry(model.clone())
-                        .or_insert_with(|| Arc::new(Semaphore::new(limit as usize)))
-                        .clone()
-                };
-
-                let queue_timeout = Duration::from_millis(self.concurrency_queue_timeout_ms);
-                // H-tier：metrics label 走 `known_models` 白名单（见 `metrics_model`）。
-                // 不经白名单的话，client 发 `{"model":"…注入任意串…"}` 能把 Prometheus
-                // 时间序列标签基数吹爆、 имени 污染。内部信号量 map 仍按**原始** model
-                // 分桶（合法名才有错误-debug 价值），仅 metrics label 这层 sanitize。
-                let metrics_label = self.metrics_model(model.as_str()).to_string();
-                let permit =
-                    match tokio::time::timeout(queue_timeout, semaphore.clone().acquire_owned())
-                        .await
-                    {
-                        Ok(Ok(permit)) => {
-                            self.metrics
-                                .inc_concurrency_acquire_total(&metrics_label, "ok");
-                            permit
-                        }
-                        Ok(Err(_)) => {
-                            self.metrics
-                                .inc_concurrency_acquire_total(&metrics_label, "closed");
-                            return Err(warp::reject::custom(ServiceUnavailable {
-                                msg: format!("Concurrency semaphore closed for model {}", model),
-                            }));
-                        }
-                        Err(_) => {
-                            self.metrics
-                                .inc_concurrency_acquire_total(&metrics_label, "timeout");
-                            let resp = warp::http::Response::builder()
-                                .status(warp::http::StatusCode::SERVICE_UNAVAILABLE)
-                                .header(
-                                    "Retry-After",
-                                    (self.concurrency_queue_timeout_ms / 1000)
-                                        .max(1)
-                                        .to_string(),
-                                )
-                                .body(warp::hyper::Body::from(format!(
-                                    "Model {} concurrency limit reached, queue timeout",
-                                    model
-                                )))
-                                .unwrap();
-                            return Ok(resp);
-                        }
-                    };
-
-                // 获取时记录当前并发（取走 permit 后）。
-                self.metrics
-                    .set_concurrency_current(&metrics_label, semaphore.available_permits() as i64);
-
-                // guard 持有 permit 并在 drop 时刷新 gauge。流式成功 body 它被移入
-                // 响应流（`GuardedStream`），故仅当客户端排空完 body 时槽才归还信号
-                // 量——与 NVIDIA 上游 worker 实际释放之时一致——而非 `handle_request`
-                // 返回之时（可能远早于流结束）。对其它每个退出路径，它在 `handle_request`
-                // 本帧 drop，permit 被回收。
-                let guard = ConcurrencyGuard {
-                    permit,
-                    semaphore: semaphore.clone(),
-                    metrics: self.metrics.clone(),
-                    model: metrics_label,
-                };
-                concurrency_guard = Some(guard);
-            }
-        }
-
-        // --- 带指数退避重试的上游尝试循环 ---
-        //
-        // 仅 401 *不带* `Retry-After` 才触发对另一个健康 key 的重试，带指数退避
-        //（backoff_base * 2^attempt，以 backoff_max 为上限）睡眠。每次这种失败都会
-        // 递增该 key 的 fail_count；一旦超过 `auth_fail_threshold` 即把该 key 标记为
-        // Disabled。
-        //
-        // 401 *带* `Retry-After`，以及任何情况下的 429/403，都*不*重试：它们是确定性
-        // 上游决策，在另一个 key 上重试只会烧掉整个池。
-        let mut attempt: u32 = 0;
-        loop {
-            let is_last_attempt = attempt >= self.retry_config.max_retries;
-            let attempt_fut = self.process_upstream_attempt(
-                key_guard.handle(),
-                &method,
-                &url,
-                &headers,
-                &request_body,
-                is_streaming,
-                &model,
-                &body_summary,
-                &client_req_id,
-                is_last_attempt,
-                attempt,
-                body_value.is_some(),
-                &mut concurrency_guard,
-                // in_flight 租约：流式成功时移入响应 body 流，使该 key 的
-                // 在途计数覆盖到客户端排空流为止；其它结果下 lease 在尝试
-                // 结束时 drop 并退款（与 guard 共享幂等标志）。
-                Some(key_guard.lease()),
-            );
-
-            // 对流式请求，我们有显式流式超时（>0）；未设（0）时继承
-            // `request_timeout_secs`——这与 config 文档字符串一致（"0 = use
-            // request_timeout_seconds"），故一个停摆的上游 worker 不会在持有健康池流量
-            // 人质的同时永久钉住一个 key + 并发槽。该超时只 bounds connect + send +
-            // 接收 headers + 有界 peek 前缀（TTFB-ish），而非流的总排空：长 token 生成
-            // 不被中止。
-            let timeout_secs = if is_streaming {
-                if self.request_timeout_streaming_secs > 0 {
-                    self.request_timeout_streaming_secs
-                } else {
-                    self.request_timeout_secs
-                }
-            } else {
-                self.request_timeout_secs
-            };
-            let result = if timeout_secs == 0 {
-                attempt_fut.await
-            } else {
-                match tokio::time::timeout(Duration::from_secs(timeout_secs), attempt_fut).await {
-                    Ok(r) => r,
-                    Err(_) => {
-                        // 只在此冷却一次（标记 mark_bad）；warn / failure.log 在
-                        // `AttemptError::Timeout` 分支里统一记录，避免同一事件
-                        // 被记录两次。
-                        let k = key_guard.handle().key().await;
-                        self.key_pool.mark_bad(&k, None).await;
-                        Err(AttemptError::Timeout)
-                    }
-                }
-            };
-
-            match result {
-                Ok(AttemptResponse::Done(resp)) => {
-                    // 不在此提前 release：流式响应的 in_flight 租约已移入 body
-                    // 流（客户端排空时才退款）；非流式的 lease 已在尝试结束时
-                    // 退款。guard 自身 Drop / 后续 release 均为幂等 no-op。
-                    // 上游成功——网络恢复的最强信号，重置全局网络熔断计数、立即
-                    // 让路（即便熔断还没打开也无害：清零是幂等的）。
-                    self.network_breaker.record_success();
-                    self.metrics.observe_latency(start.elapsed().as_secs_f64());
-                    debug!(
-                        client_req_id = %client_req_id,
-                        total_attempts = attempt + 1,
-                        elapsed_ms = start.elapsed().as_millis(),
-                        "请求成功完成"
-                    );
-                    return Ok(resp);
-                }
-                Ok(AttemptResponse::Retry) => {
-                    // 可重试上游状态（不带 Retry-After 的 401、503 或 500）——调用方仍有
-                    // 重试预算。
-                    if attempt < self.retry_config.max_retries {
-                        if let Some(next) = self.acquire_retry_key(&mut tried_key_hashes).await {
-                            let will_retry_again = attempt + 1 < self.retry_config.max_retries;
-                            self.metrics.inc_retry_attempt_failure();
-                            // 切换前释放当前 handle。
-                            key_guard.release();
-                            let got_backup = next.try_consume_token(self.token_wait_ms).await;
-                            let got_token = got_backup;
-                            if !got_token {
-                                next.dec_in_flight();
-                                self.metrics.inc_key_switch_token_starvation();
-                                warn!("重试 key token 饥饿；放弃");
-                                self.metrics.inc_error();
-                                return Err(warp::reject::custom(BadGateway {
-                                    msg: "Upstream retry failed".into(),
-                                }));
-                            }
-                            // `acquire_retry_key` 已对 `next` inc；把它移入 guard
-                            //（上方旧 key 已释放，故 `swap` 内部的 `release()` 是 no-op）。
-                            key_guard.swap(next);
-                            attempt += 1;
-                            if will_retry_again {
-                                self.backoff_sleep(attempt).await;
-                            }
-                            warn!(
-                                client_req_id = %client_req_id,
-                                attempt = attempt,
-                                "用另一个 key 重试上游尝试"
-                            );
-                            continue;
-                        }
-                        warn!(client_req_id = %client_req_id, attempt = attempt, "无其他可用 key；外抛可重试错误");
-                    }
-                    // 防御性回退（helper 在最后一次尝试时应已返回 Done）。
-                    key_guard.release();
-                    self.metrics.inc_error();
-                    return Err(warp::reject::custom(BadGateway {
-                        msg: "Upstream retryable error".into(),
-                    }));
-                }
-                Err(AttemptError::Network(e)) => {
-                    // 网络层错误：降权（不冷却），且若仍有重试次数则换另一个 key、
-                    // 不把它计为鉴权失败。
-                    let k = key_guard.handle().key().await;
-                    warn!(key = %mask_key(&k), "请求发送错误: {}", e);
-                    failure_log::write_failure(
-                        method.as_str(),
-                        &url,
-                        &url,
-                        &model,
-                        &k,
-                        None,
-                        "network_error",
-                        &e.to_string(),
-                        "",
-                        &body_summary,
-                        attempt,
-                        Some("network"),
-                        next_req_id(),
-                        &client_req_id,
-                        Some("network"),
-                    );
-                    // 不用 `mark_bad`（冷却 60s + fail_count++）：网络错误与 key 无关
-                    //——failure.log（2026-09-23 爆发）里 25 个 key 全部出现过同样的
-                    // connect timeout，且同一时段其他请求成功。冷却 key 治不了网络，
-                    // 只会让客户端的并发请求在几秒内把全池打进 Cooling、网络恢复后
-                    // 还要等 cool_down_task/健康探测（30s 周期）逐个捞回来。改用
-                    // `mark_transient_failure`（仅降权半、不冷却、不动 fail_count）
-                    // ——正是为「瞬态、非 key 级失败」设计的：多 key 池优先换 key，
-                    // 单 key 池仍能续试。
-                    self.key_pool.mark_transient_failure(&k).await;
-                    // 计入全局网络熔断：跨 key 连续网络错误达阈值后在滚动窗口内
-                    // 直接 503 + Retry-After（见 `handle_request` 最前面的检查点）。
-                    self.network_breaker.record_error();
-                    // 按 reqwest 错误语义分 kind 上报：`is_timeout` = 连接/发送超时
-                    //（上游慢），`is_connect` = 建连失败（DNS/TCP/TLS），其余 = 连接
-                    // 中途被断（EOF，服务端 keep-alive 静默断开）。分开后 dashboard
-                    // 能区分「上游慢」和「连接被断」两种形态（failure.log 里两种
-                    // 都出现过：123 条 timeout、33 条 EOF）。
-                    let net_kind = if e.is_timeout() {
-                        "timeout"
-                    } else if e.is_connect() {
-                        "connect"
-                    } else {
-                        "eof"
-                    };
-                    self.metrics
-                        .inc_network_errors_total(self.metrics_model(&model), net_kind);
-                    // 网络错误常跨 key 相关（NVIDIA 维护、DNS 抖动、本地网络中断）：在
-                    // 不同 key 上重试 `max_retries`（默认 3）次只会让已经收了 ~10s 连接
-                    // 超时的客户端更痛苦。把网络错误重试上限封为 1 次额外尝试。
-                    let network_retry_cap: u32 = 1;
-                    if attempt < network_retry_cap && attempt < self.retry_config.max_retries {
-                        if let Some(next) = self.acquire_retry_key(&mut tried_key_hashes).await {
-                            // 网络上限 = 1 → 无进一步重试；但**不**完全跳过退避：
-                            // failure.log 里 56/59 对 retry gap 恰为 5.0s（连接超时 +
-                            // 立即重试）、81% 的重试仍失败——立即重试对跨 key 网络故障
-                            // 无益。走通用 `backoff_sleep`（attempt=1 → base 200ms +
-                            // jitter 100ms）给本地网络/上游恢复留一点窗口。
-                            let will_retry_again = true;
-                            self.metrics.inc_retry_attempt_failure();
-                            key_guard.release();
-                            let got_backup = next.try_consume_token(self.token_wait_ms).await;
-                            let got_token = got_backup;
-                            if !got_token {
-                                next.dec_in_flight();
-                                self.metrics.inc_key_switch_token_starvation();
-                                warn!(client_req_id = %client_req_id, attempt = attempt, "网络错误后重试 key token 饥饿");
-                                self.metrics.inc_error();
-                                return Err(warp::reject::custom(BadGateway {
-                                    msg: "Upstream request failed".into(),
-                                }));
-                            }
-                            key_guard.swap(next);
-                            attempt += 1;
-                            if will_retry_again {
-                                self.backoff_sleep(attempt).await;
-                            }
-                            warn!(
-                                client_req_id = %client_req_id,
-                                attempt = attempt,
-                                "用另一个 key 重试上游发送"
-                            );
-                            continue;
-                        }
-                    }
-                    key_guard.release();
-                    self.metrics.inc_error();
-                    return Err(warp::reject::custom(BadGateway {
-                        msg: "Upstream request failed".into(),
-                    }));
-                }
-                Err(AttemptError::Timeout) => {
-                    let k = key_guard.handle().key().await;
-                    warn!(key = %mask_key(&k), "上游请求超时");
-                    failure_log::write_failure(
-                        method.as_str(),
-                        &url,
-                        &url,
-                        &model,
-                        &k,
-                        None,
-                        "timeout",
-                        &format!(
-                            "exceeded request_timeout_secs={}",
-                            self.request_timeout_secs
-                        ),
-                        "",
-                        &body_summary,
-                        attempt,
-                        Some("timeout"),
-                        next_req_id(),
-                        &client_req_id,
-                        Some("timeout"),
-                    );
-                    // 应用层请求超时也计入网络错误 metrics（kind="request_timeout"
-                    // 与 reqwest 的连接超时/EOF 区分开）：此前此分支只写 failure.log
-                    // 不进 metrics，dashboard 看不到这类上游慢。
-                    self.metrics
-                        .inc_network_errors_total(self.metrics_model(&model), "request_timeout");
-                    if attempt < self.retry_config.max_retries {
-                        if let Some(next) = self.acquire_retry_key(&mut tried_key_hashes).await {
-                            let will_retry_again = attempt + 1 < self.retry_config.max_retries;
-                            self.metrics.inc_retry_attempt_failure();
-                            key_guard.release();
-                            let got_backup = next.try_consume_token(self.token_wait_ms).await;
-                            let got_token = got_backup;
-                            if !got_token {
-                                next.dec_in_flight();
-                                self.metrics.inc_key_switch_token_starvation();
-                                warn!(client_req_id = %client_req_id, attempt = attempt, "超时后重试 key token 饥饿");
-                                self.metrics.inc_error();
-                                return Err(warp::reject::custom(BadGateway {
-                                    msg: "Upstream request timed out".into(),
-                                }));
-                            }
-                            key_guard.swap(next);
-                            attempt += 1;
-                            if will_retry_again {
-                                self.backoff_sleep(attempt).await;
-                            }
-                            warn!(
-                                client_req_id = %client_req_id,
-                                attempt = attempt,
-                                "上游超时后用另一个 key 重试"
-                            );
-                            continue;
-                        }
-                    }
-                    key_guard.release();
-                    self.metrics.inc_error();
-                    return Err(warp::reject::custom(BadGateway {
-                        msg: "Upstream request timed out".into(),
-                    }));
-                }
-                Err(AttemptError::BodyRead(e)) => {
-                    let k = key_guard.handle().key().await;
-                    error!(key = %mask_key(&k), "读取响应 body 失败: {}", e);
-                    failure_log::write_failure(
-                        method.as_str(),
-                        &url,
-                        &url,
-                        &model,
-                        &k,
-                        None,
-                        "body_read_error",
-                        &e.to_string(),
-                        "",
-                        &body_summary,
-                        attempt,
-                        Some("body_read"),
-                        next_req_id(),
-                        &client_req_id,
-                        Some("body_read"),
-                    );
-                    key_guard.release();
-                    return Err(warp::reject::custom(BadGateway {
-                        msg: "Failed to read response body".into(),
-                    }));
-                }
-                Err(AttemptError::Fatal(r)) => {
-                    key_guard.release();
-                    return Err(r);
-                }
-            }
-        }
-    }
-
-    /// 带抖动的指数退避睡眠：`base * 2^(attempt-1) + jitter`，以 `max` 为上限。
-    /// 为一次重试获取一个 key，优先选本请求尚未用过的。把所选 key 的 identity 记录
-    /// 进 `tried_key_hashes`。
-    ///
-    /// 当所有活跃 key 本请求都已试过时回退到 `acquire()`（允许重试已用过的
-    /// key）——例如单 key 部署。在那里，对同一 key 在 401/503 上重试比外抛 5xx 更
-    /// 可取，因为 NVIDIA 侧瞬态失败常在第二次尝试时清除，而原始重试预算恰为此存在。
-    async fn acquire_retry_key(
-        &self,
-        tried_key_hashes: &mut Vec<u64>,
-    ) -> Option<crate::key_pool::KeyStateHandle> {
-        if let Some(k) = self.key_pool.acquire_excluding(tried_key_hashes).await {
-            tried_key_hashes.push(k.identity());
-            return Some(k);
-        }
-        if let Some(k) = self.key_pool.acquire().await {
-            let h = k.identity();
-            if !tried_key_hashes.contains(&h) {
-                tried_key_hashes.push(h);
-            }
-            Some(k)
-        } else {
-            None
-        }
+        self.dispatch(dispatch::Request {
+            method: &method,
+            url: &url,
+            headers: &headers,
+            body: body_bytes,
+            streaming: is_streaming,
+            model: &model,
+            summary: body_summary,
+            has_backup: false,
+            id: &client_req_id,
+            json: body_value.is_some(),
+            start,
+        })
+        .await
     }
 
     async fn backoff_sleep(&self, attempt: u32) {
@@ -2869,28 +2234,22 @@ impl Proxy {
         tokio::time::sleep(Duration::from_millis(delay)).await;
     }
 
-    /// 发送一次上游请求、分类响应，并构造回复。
-    ///
-    /// 仅当 `is_last_attempt` 为 false 时不带 `Retry-After` 的 401 返回 `Retry`。
-    /// 其它所有结果要么是已完成响应、要么是不可重试错误。
-    #[allow(clippy::too_many_arguments)]
+    /// 一次上游尝试只负责发出请求和分类，是否再次调度由 dispatch 统一控制。
     async fn process_upstream_attempt(
         &self,
-        key_handle: &crate::key_pool::KeyStateHandle,
-        method: &warp::http::Method,
-        url: &str,
-        headers: &warp::http::HeaderMap,
-        request_body: &bytes::Bytes,
-        is_streaming: bool,
-        model: &str,
-        body_summary: &str,
-        client_req_id: &str,
+        key_handle: &KeyStateHandle,
+        req: &dispatch::Request<'_>,
         is_last_attempt: bool,
         attempt: u32,
-        request_body_is_json: bool,
-        concurrency_guard: &mut Option<ConcurrencyGuard>,
-        in_flight_lease: Option<InFlightLease>,
     ) -> Result<AttemptResponse, AttemptError> {
+        let (method, url, headers, request_body) = (req.method, req.url, req.headers, &req.body);
+        let (is_streaming, model, body_summary, client_req_id, request_body_is_json) = (
+            req.streaming,
+            req.model,
+            req.summary.as_str(),
+            req.id,
+            req.json,
+        );
         let key_str = key_handle.key().await;
         // 稳定句柄身份（与重试排除集合一致）；此前误取了引用参数的栈地址，
         // 该值随调用变化、与任何 key 都不对应。
@@ -2912,7 +2271,35 @@ impl Proxy {
             is_streaming,
             request_body_is_json,
         );
-        let resp = req_builder.send().await.map_err(AttemptError::Network)?;
+        let sent = std::time::Instant::now();
+        let send = req_builder.send();
+        let resp = if req.has_backup && !is_last_attempt && self.model_fallback_timeout_seconds > 0
+        {
+            let limit = Duration::from_secs(self.model_fallback_timeout_seconds);
+            match tokio::time::timeout(limit, send).await {
+                Ok(result) => result,
+                Err(_) => {
+                    self.metrics
+                        .inc_network_errors_total(self.metrics_model(model), "model_timeout");
+                    if self.key_pool.record_model_failure(key_handle, model).await {
+                        self.metrics.inc_circuit_breaker_triggered();
+                    }
+                    let mut response = dispatch::failure(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "model_timeout",
+                        "Model did not return headers in time",
+                        client_req_id,
+                        None,
+                    );
+                    response.extensions_mut().insert(dispatch::ModelUnavailable);
+                    return Ok(AttemptResponse::Done(response));
+                }
+            }
+        } else {
+            send.await
+        }
+        .map_err(AttemptError::Network)?;
+        crate::metrics::observe_headers(self.metrics_model(model), sent.elapsed().as_secs_f64());
 
         let status = resp.status();
         let content_type = resp
@@ -2939,106 +2326,28 @@ impl Proxy {
             .map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec()))
             .collect();
 
-        // 透传流式：当客户端要 `stream`、且上游以 SSE 响应时，原样把上游流转发
-        // 而不缓冲。
-        if is_streaming && is_sse && status.is_success() {
-            // 流式成功也要闭合健康环：在 headers 到达、`status` 判 2xx 时
-            // mark_good / inc_success。SSE 无下游可观测的 body 分类点，故此处
-            // 是唯一可判"上游接受了请求并开始产出"的位置。此前此分支在统一
-            // 处理点之前 return，导致流式成功从不复位 fail_count / 熔断计数，
-            // 且成功指标严重失真。中途流断的残流无法回溯撤销，这与非流式
-            // body 路径（headers 到达即 good）的既有语义一致。
-            self.key_pool.mark_good(&key_str).await;
-            self.metrics.inc_success();
-            let resp = self
-                .handle_passthrough_stream(
-                    resp,
-                    resp_headers,
-                    status,
-                    client_req_id,
-                    concurrency_guard.take(),
-                    in_flight_lease,
-                )
-                .await
-                .map_err(AttemptError::Fatal)?;
-            return Ok(AttemptResponse::Done(resp));
-        }
-
-        // 成功的非 SSE 响应：把上游 bytes_stream 转发给客户端、不缓冲。NVIDIA
-        // worker 期望下游排空 body 以释放推理资源；`resp.bytes().await` 会把整个
-        // body 驻内存直至（可能慢的）客户端读完，触发 503 `ResourceExhausted:
-        // Worker local total request limit reached`。在此标记 key 为 good，然后
-        // 流式产出。
-        //
-        // 仅当启用空 choices 合成时才有界地 peek body：把 body 读到
-        // `EMPTY_CHOICES_PEEK_BYTES` 为止，若解析为带空 `choices` 数组的 JSON 对象，
-        // 则改写为一个合法的单 choice 响应（使 cc-switch 的非流式转换器不在其上 422）。
-        // 任何其它 body——非 JSON、大完成体、或非空 `choices`——回到与从前相同的零
-        // 所有权透传，并把已缓冲前缀 prepend 到流上。
         if status.is_success() {
-            // 推迟 `mark_good` / `inc_success` 直到我们知道这个 200 究竟是真实完成
-            // 还是 NVIDIA 空壳软失败（200、`usage:null`、无推理）。空壳不是成功：把它当
-            // 成成功既会虚增成功指标，又会通过 `mark_good` →
-            // `reset_all_circuit_breakers` 清掉空壳路径（下方
-            // `handle_empty_shell_failure`）正在累积的每模型 cb 计数器，使空壳断路器
-            // 在默认阈值下几乎不可达。对遗留路径（合成禁用）我们无法检视 body，因此
-            // 如前那样早早标 good。
-            let outcome = if self.synthesize_empty_choices {
-                self.handle_success_maybe_synthesize(
-                    resp,
-                    resp_headers,
-                    status,
-                    client_req_id,
-                    concurrency_guard,
-                    in_flight_lease,
-                )
-                .await
-            } else {
-                // 合成禁用——空壳重试路径无法检视 body，故原样透传（遗留行为）；
-                // 此为真实成功。
-                self.key_pool.mark_good(&key_str).await;
-                self.metrics.inc_success();
+            let outcome = if is_sse || !self.synthesize_empty_choices {
                 self.handle_passthrough_stream(
                     resp,
                     resp_headers,
                     status,
                     client_req_id,
-                    concurrency_guard.take(),
-                    in_flight_lease,
+                    is_sse.then(|| (req.start, self.metrics_model(model).to_owned())),
                 )
                 .await
                 .map(SuccessOutcome::Response)
-            }
-            .map_err(AttemptError::Fatal)?;
+                .map_err(AttemptError::Fatal)
+            } else {
+                self.handle_success_maybe_synthesize(resp, resp_headers, status, client_req_id)
+                    .await
+            }?;
             return Ok(match outcome {
                 SuccessOutcome::Response(resp) => {
-                    // 真实完成（合成路径已确认 choices，或遗留透传上方已标 good）。
-                    // 合成路径仅在此——body 通过空壳检查后——才标 good。
-                    if self.synthesize_empty_choices {
-                        self.key_pool.mark_good(&key_str).await;
-                        self.metrics.inc_success();
-                    }
+                    self.key_pool.mark_model_good(&key_str, model).await;
                     AttemptResponse::Done(resp)
                 }
-                SuccessOutcome::ShellFailure { body } => {
-                    // NVIDIA 空壳软失败——无推理发生。外抛真实原因、而非误导性的空
-                    // body。可选地用 clamp 后的 `max_tokens` 重试一次。刻意在这里
-                    // *不* 标 good / inc_success：空壳是软失败，cb 计数器必须保留，使
-                    // 重复空壳能击穿断路器。
-                    self.handle_empty_shell_failure(
-                        body,
-                        method,
-                        url,
-                        headers,
-                        request_body,
-                        model,
-                        &key_str,
-                        body_summary,
-                        client_req_id,
-                        attempt,
-                    )
-                    .await?
-                }
+                SuccessOutcome::ShellFailure { body } => AttemptResponse::Shell(body),
             });
         }
 
@@ -3063,6 +2372,21 @@ impl Proxy {
             .and_then(parse_retry_after);
 
         // 从此起 status 为非成功（成功路径已在上方返回）。
+        if matches!(
+            status,
+            StatusCode::GATEWAY_TIMEOUT | StatusCode::SERVICE_UNAVAILABLE
+        ) && self.key_pool.record_model_failure(key_handle, model).await
+        {
+            self.metrics.inc_circuit_breaker_triggered();
+        }
+        if status == StatusCode::GONE && url.ends_with("/v1/chat/completions") && !model.is_empty()
+        {
+            let mut retired = self.retired.lock().await;
+            retired.retain(|_, at| at.elapsed() < Duration::from_secs(300));
+            if retired.len() < 1024 && model.len() <= 256 {
+                retired.insert(model.to_owned(), std::time::Instant::now());
+            }
+        }
         if status == reqwest::StatusCode::UNAUTHORIZED {
             // 401 是我们唯一重试的状态：它是最清晰的"该特定 key 被拒"信号。
             if let Some(ra) = retry_after {
@@ -3072,7 +2396,7 @@ impl Proxy {
                     "上游 401 带 Retry-After；冷却 key，不重试"
                 );
                 self.key_pool.mark_bad(&key_str, Some(ra)).await;
-                self.metrics.inc_error();
+
                 // 继续下去：直接交付此响应。
             } else {
                 // 记录失败（同时把该 key 权重减半，使下一次获取不太会再选它）。
@@ -3087,7 +2411,7 @@ impl Proxy {
                     attempt_limit = self.retry_config.max_retries,
                     "重试预算耗尽；透传 401"
                 );
-                self.metrics.inc_error();
+
                 // 继续下去：直接交付此响应。
             }
         } else if status == reqwest::StatusCode::INTERNAL_SERVER_ERROR {
@@ -3096,7 +2420,7 @@ impl Proxy {
             // 见于 z-ai/glm-5.2、同一 prompt 数秒后在另一个 key 上成功。当剩余预算、且
             // retry_on_500 启用时，在另一个 key 上重试（镜像 503 路径）。此处不尊重
             // Retry-After，因为 NVIDIA 的 500 不带它；把 key 标为降权而非 bad。
-            if !is_last_attempt && self.retry_on_500 {
+            if !is_last_attempt && self.retry_on_500 && !req.has_backup && retry_after.is_none() {
                 // 瞬态 per-request worker 失败：刻意**不**走 `mark_failure`（那条
                 // 路径累加 `fail_count` 并在 `auth_fail_threshold` 时把 key 置
                 // `Disabled`——一个偶发 GLM 5xx 连续 3 个 key 就会把本池好的 key
@@ -3113,7 +2437,7 @@ impl Proxy {
                     status = %status,
                     "上游 500（Failed to generate completions）；在另一个 key 上重试"
                 );
-                self.metrics.inc_error();
+
                 return Ok(AttemptResponse::Retry);
             }
             warn!(
@@ -3121,7 +2445,7 @@ impl Proxy {
                 attempt_limit = self.retry_config.max_retries,
                 "500 重试预算耗尽或重试被禁用；透传"
             );
-            self.metrics.inc_error();
+
             // 继续下去：直接交付此响应。
         } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS
             || status == reqwest::StatusCode::FORBIDDEN
@@ -3145,7 +2469,7 @@ impl Proxy {
                 self.key_pool.mark_bad(&key_str, Some(ra)).await;
             } else if is_503 {
                 // 不带 Retry-After 的 503：瞬态容量耗尽。若有重试预算则换另一个 key。
-                if !is_last_attempt && self.retry_on_503 {
+                if !is_last_attempt && self.retry_on_503 && !req.has_backup {
                     // 重试前可选的健康探测
                     if self.probe_before_503_retry {
                         let probe_ok = self.probe_upstream_health().await;
@@ -3154,7 +2478,7 @@ impl Proxy {
                                 client_req_id = %client_req_id,
                                 "503 重试前上游健康探测失败；透传 503"
                             );
-                            self.metrics.inc_error();
+
                             // 继续下去交付 503 响应
                         } else {
                             // 探测成功，继续重试。503 是瞬态容量耗尽，不是鉴权
@@ -3176,7 +2500,7 @@ impl Proxy {
                     attempt_limit = self.retry_config.max_retries,
                     "503 重试预算耗尽或重试被禁用；透传"
                 );
-                self.metrics.inc_error();
+
                 // 继续下去：直接交付此响应。
             } else {
                 // 不带 Retry-After 的 429/403
@@ -3210,55 +2534,7 @@ impl Proxy {
                     self.key_pool.mark_bad(&key_str, None).await;
                 }
             }
-            self.metrics.inc_error();
-        } else {
-            // 其它 4xx/5xx：原样外抛、不对 key 惩罚。
-            self.metrics.inc_error();
         }
-
-        // ── 针对 empty-shell/504/503 响应的断路器 ────────────────────────
-        // 跟踪每 key 连续空壳软失败（200、usage:null）与 504 网关超时 / 503 不可用。
-        // 当达到阈值则冷却该 key，防止对降级端点反复重试。
-        if status == reqwest::StatusCode::OK {
-            // 检查这是否为空壳响应（已在前文 handle_empty_shell_failure 里记录）。
-            // failure.log 已捕获它，故这里仅通过判断响应是否为空壳来跟踪。
-            // 注意：我们只对那些未被成功路径处理的 2xx 响应到达这里（例如经
-            // handle_empty_shell_failure 返回 502 的空壳）。
-        } else if status == reqwest::StatusCode::GATEWAY_TIMEOUT
-            || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-        {
-            // 504（Gateway Timeout）或 503（Service Unavailable: Worker local
-            // total request limit reached）——计入断路器（若配置则按模型）
-            if self.circuit_breaker_threshold > 0 {
-                let cb_model = if self.circuit_breaker_per_model {
-                    model
-                } else {
-                    "global"
-                };
-                self.key_pool
-                    .increment_circuit_breaker(&key_str, cb_model, self.circuit_breaker_threshold)
-                    .await;
-                if self
-                    .key_pool
-                    .check_circuit_breaker(&key_str, cb_model, self.circuit_breaker_threshold)
-                    .await
-                {
-                    warn!(
-                        key = %mask_key(&key_str),
-                        model = %model,
-                        threshold = self.circuit_breaker_threshold,
-                        status = %status.as_u16(),
-                        "断路器触发：连续过多 503/504/空壳响应；冷却 key"
-                    );
-                    self.key_pool.mark_bad(&key_str, None).await;
-                    self.metrics.inc_circuit_breaker_triggered();
-                }
-            }
-        }
-
-        // 成功 Chat Completion 响应的 token 统计在已缓冲 body 时收集——即仅下方非
-        // 成功路径上、而这些路径从无 usage。成功响应以流转发、我们不缓冲 body，故此
-        // 处无可记录。日后需要流上 usage 时，用一个解析最终 chunk 的 tap 包住流。
 
         // ── 结构化失败日志（failure.log JSONL）──────────────────────────
         // 单一 hook 覆盖所有非 2xx 上游结果。我们要浮现的诊断要点：status、model
@@ -3323,6 +2599,8 @@ impl Proxy {
         // {"error":{"code":503,...}}（数字），但 OpenAI 的 schema 与 Cursor 这类 Go
         // 客户端期望 `code` 为字符串。无条件应用到每个缓冲 body——无 `code` 字段的
         // 成功响应为 no-op。
+        let degraded = status == StatusCode::BAD_REQUEST
+            && crate::catalog::classify(status, &body_bytes) == "degraded";
         let final_body = coerce_json_body(&body_bytes);
 
         let mut response_builder = warp::http::Response::builder().status(status);
@@ -3331,11 +2609,23 @@ impl Proxy {
         apply_forwarded_response_headers(&mut response_builder, resp_headers, true);
 
         let body = warp::hyper::Body::from(final_body);
-        let resp = response_builder.body(body).map_err(|e| {
-            AttemptError::Fatal(warp::reject::custom(BadGateway {
-                msg: format!("Failed to build response: {}", e),
-            }))
-        })?;
+        let mut resp = response_builder.body(body).unwrap_or_else(|_| {
+            dispatch::failure(
+                StatusCode::BAD_GATEWAY,
+                "bad_gateway",
+                "Invalid upstream response",
+                client_req_id,
+                None,
+            )
+        });
+        if !resp.headers().contains_key("retry-after")
+            && (degraded
+                || matches!(status.as_u16(), 410 | 502 | 504)
+                || (status.as_u16() == 503 && self.retry_on_503)
+                || (status.as_u16() == 500 && self.retry_on_500))
+        {
+            resp.extensions_mut().insert(dispatch::ModelUnavailable);
+        }
         Ok(AttemptResponse::Done(resp))
     }
 
@@ -3350,8 +2640,7 @@ impl Proxy {
         resp_headers: Vec<(String, Vec<u8>)>,
         status: warp::http::StatusCode,
         client_req_id: &str,
-        concurrency_guard: Option<ConcurrencyGuard>,
-        in_flight_lease: Option<InFlightLease>,
+        first_text: Option<(std::time::Instant, String)>,
     ) -> Result<warp::http::Response<warp::hyper::Body>, Rejection> {
         let upstream = resp.bytes_stream();
         // 先把上游 reqwest 错误映射为 std::io::Error，再用 CoerceSseTap 包住：把跨
@@ -3375,6 +2664,7 @@ impl Proxy {
                 metrics: self.metrics.clone(),
                 carry: String::new(),
                 feed_buf: Vec::new(),
+                first_text,
                 usage: None,
                 saw_choices: false,
                 saw_empty_choices: false,
@@ -3385,18 +2675,7 @@ impl Proxy {
 
         let mut response_builder = warp::http::Response::builder().status(status);
         apply_forwarded_response_headers(&mut response_builder, resp_headers, false);
-        // 把并发槽 / in_flight 租约移入 body 流：槽与 key 计数都在客户端排空
-        // body 时（NVIDIA worker 在流结束时释放）才归还，而非 `handle_request`
-        // 返回之时——后者可能只是响应 headers 到达、远早于 token 生成完成。
-        let body = if concurrency_guard.is_some() || in_flight_lease.is_some() {
-            warp::hyper::Body::wrap_stream(Box::pin(GuardedStream {
-                inner: tapped,
-                _concurrency: concurrency_guard,
-                _in_flight: in_flight_lease,
-            }))
-        } else {
-            warp::hyper::Body::wrap_stream(tapped)
-        };
+        let body = warp::hyper::Body::wrap_stream(tapped);
         Ok(response_builder.body(body).unwrap_or_else(|_| {
             warp::http::Response::builder()
                 .status(status)
@@ -3427,22 +2706,13 @@ impl Proxy {
         resp_headers: Vec<(String, Vec<u8>)>,
         status: warp::http::StatusCode,
         client_req_id: &str,
-        concurrency_guard: &mut Option<ConcurrencyGuard>,
-        in_flight_lease: Option<InFlightLease>,
-    ) -> Result<SuccessOutcome, Rejection> {
+    ) -> Result<SuccessOutcome, AttemptError> {
         let mut upstream = resp.bytes_stream();
         let mut buf: Vec<u8> = Vec::new();
 
         while let Some(chunk_res) = upstream.next().await {
-            let chunk = match chunk_res {
-                Ok(c) => c,
-                Err(e) => {
-                    warn!(client_req_id = %client_req_id, "成功 peek 读取错误: {}", e);
-                    // 转发现有内容再加一个错误尾；客户端会看到一条截断流，
-                    // 与透传一样。
-                    break;
-                }
-            };
+            // 尚未发送响应头，读取失败可安全地返回 502。
+            let chunk = chunk_res.map_err(AttemptError::BodyRead)?;
             buf.extend_from_slice(&chunk);
             // JSON 对象一定以 `}` 结尾——仅当缓冲尾部出现 `}` 时才尝试整段解析，
             // 否则继续读。此前每个 chunk 都对至多 64 KiB 的缓冲做一次全解析，
@@ -3482,8 +2752,9 @@ impl Proxy {
                         }
                         // 确认是 cc-switch 422 触发源（形态 (a)）。合成并交付一个正常
                         //（缓冲）JSON body——上游已结束，无更多流可转发。
-                        let resp =
-                            self.respond_synthesized_empty_choices(v, resp_headers, client_req_id)?;
+                        let resp = self
+                            .respond_synthesized_empty_choices(v, resp_headers, client_req_id)
+                            .map_err(AttemptError::Fatal)?;
                         return Ok(SuccessOutcome::Response(resp));
                     }
                     // 非空 choices：普通完成。停止 peek，把已读前缀 + 剩余部分透传。
@@ -3535,6 +2806,7 @@ impl Proxy {
                 metrics: self.metrics.clone(),
                 carry: String::new(),
                 feed_buf: Vec::new(),
+                first_text: None,
                 usage: None,
                 saw_choices: false,
                 saw_empty_choices: false,
@@ -3548,19 +2820,7 @@ impl Proxy {
         // 响应现为已知长度、带缓冲前缀的流；我们略去 Content-Length（用 chunked）
         // 以保持字节忠实、而无需为前缀 + 动态剩余重算它。
         //
-        // 把并发 guard 与 in_flight 租约移入 body 流以覆盖流式 fallthrough（上方）
-        // ——上游 worker 仍在生成。合成缓冲路径（更早返回）不取这些 guard；调用方
-        // 帧持有并在返回时 drop，这没问题因该 body 已全缓冲（无更多上游工作）。
-        let concurrency = concurrency_guard.take();
-        let body = if concurrency.is_some() || in_flight_lease.is_some() {
-            warp::hyper::Body::wrap_stream(Box::pin(GuardedStream {
-                inner: tapped,
-                _concurrency: concurrency,
-                _in_flight: in_flight_lease,
-            }))
-        } else {
-            warp::hyper::Body::wrap_stream(tapped)
-        };
+        let body = warp::hyper::Body::wrap_stream(tapped);
         let resp = response_builder.body(body).unwrap_or_else(|_| {
             warp::http::Response::builder()
                 .status(status)
@@ -3570,401 +2830,6 @@ impl Proxy {
         Ok(SuccessOutcome::Response(resp))
     }
 
-    /// 处置 NVIDIA 空壳软失败（`is_empty_shell_failure`）。完整理由见
-    /// `Config::retry_on_empty_shell`。每空壳重试上限为
-    /// `empty_shell_retry_attempts` 次额外尝试：若所有重试都空壳、或重试被禁用，我们
-    /// 外抛一个携带真实原因的 502，使 Claude Code 的 `/compact` 不再打印误导性的
-    /// "summarization produced empty response"，而是显示一个可操作的代理/网关错误。
-    #[allow(clippy::too_many_arguments)]
-    async fn handle_empty_shell_failure(
-        &self,
-        shell_body: serde_json::Value,
-        method: &warp::http::Method,
-        url: &str,
-        headers: &warp::http::HeaderMap,
-        request_body: &bytes::Bytes,
-        model: &str,
-        key_str: &str,
-        body_summary: &str,
-        client_req_id: &str,
-        retry_attempt_already_done: u32,
-    ) -> Result<AttemptResponse, AttemptError> {
-        // 把重试限制在 empty_shell_retry_attempts 次额外尝试内，且仅当调用方仍有
-        // 重试预算（尝试计数尚未耗尽 max_retries）时。
-        // `retry_attempt_already_done` 是*产生*本空壳的尝试索引；首次重试是
-        // attempt+1。
-        let can_retry = self.retry_on_empty_shell
-            && self.empty_shell_retry_attempts > 0
-            && retry_attempt_already_done < self.empty_shell_retry_attempts
-            && retry_attempt_already_done + 1 < self.retry_config.max_retries;
-
-        // 长上下文短路：当请求估算 prompt token 达到或超过
-        // `empty_shell_no_retry_prompt_tokens` 时，跳过 clamp 重试、立即外抛 502。
-        // failure.log 显示在 107k+ prompt 上 clamp 重试恢复率为 0%
-        //（49/49 再空壳）：那里的空壳意味着 `prompt + any max_tokens` 已超过模型
-        // 上下文窗口，故缩小输出预算无济于事——重试只烧一次上游往返与一个 key 槽。
-        // 我们只对*首次*空壳短路（retry_attempt_already_done == 0）：日后以 >0
-        // attempt 到来的递归重试已承诺要重试。
-        let mut prompt_too_large = false;
-        if can_retry
-            && retry_attempt_already_done == 0
-            && self.empty_shell_no_retry_prompt_tokens > 0
-        {
-            if let Some(est) = estimate_prompt_tokens(request_body, &self.est_costs) {
-                if est >= self.empty_shell_no_retry_prompt_tokens {
-                    prompt_too_large = true;
-                    warn!(
-                        client_req_id = %client_req_id,
-                        est_prompt_tokens = est,
-                        threshold = self.empty_shell_no_retry_prompt_tokens,
-                        "跳过空壳重试：prompt 超过不重试阈值"
-                    );
-                }
-            }
-        }
-        let can_retry = can_retry && !prompt_too_large;
-
-        // 预 clamp 应用于首次上游调用（在 `forward_upstream` 中），不在此处的重试
-        // 上。重试为何用 `empty_shell_retry_max_tokens` 见下方重试预算注释。
-
-        // 可选：重试前探上游健康，避免重试到降级端点。
-        if can_retry && self.empty_shell_probe_before_retry {
-            let probe_ok = self.probe_upstream_health().await;
-            if !probe_ok {
-                warn!(
-                    client_req_id = %client_req_id,
-                    "空壳重试前上游健康探测失败；外抛 502"
-                );
-                write_empty_shell_failure_log(
-                    &shell_body,
-                    request_body,
-                    client_req_id,
-                    model,
-                    key_str,
-                    url,
-                    body_summary,
-                    "empty_choices_shell_first",
-                    retry_attempt_already_done,
-                    Some("empty_shell_probe_failed"),
-                    None,
-                );
-                self.metrics.inc_error();
-                return Ok(AttemptResponse::Done(empty_shell_bad_gateway(
-                    request_body,
-                    &shell_body,
-                    client_req_id,
-                    Some((
-                        self.empty_shell_retry_max_tokens,
-                        retry_attempt_already_done + 1,
-                        "retry_skipped_probe_failed",
-                    )),
-                )));
-            }
-        }
-
-        // 把该空壳记入 failure.log，含完整请求+响应证据——无论是否重试。这是
-        // 为 jq 诊断浮现根因的路径。我们在决定 `can_retry` 之*后*记录，使
-        // `retry_reason` 反映实际后续的处置。
-        let req_fp = request_body_fingerprint(request_body);
-        let shell_fp = shell_body_fingerprint(&shell_body);
-        warn!(
-            client_req_id = %client_req_id,
-            attempt = retry_attempt_already_done,
-            will_retry = can_retry,
-            retry_max_tokens = if can_retry { Some(self.empty_shell_retry_max_tokens) } else { None },
-            shell = %shell_fp,
-            req = %req_fp,
-            "NVIDIA 空壳软失败（200、usage:null、无推理）"
-        );
-        write_empty_shell_failure_log(
-            &shell_body,
-            request_body,
-            client_req_id,
-            model,
-            key_str,
-            url,
-            body_summary,
-            "empty_choices_shell_first",
-            retry_attempt_already_done,
-            if can_retry {
-                Some("empty_shell_clamped_retry")
-            } else if prompt_too_large {
-                Some("empty_shell_no_retry_prompt_too_large")
-            } else {
-                Some("empty_shell_no_retry")
-            },
-            None,
-        );
-
-        // 跟踪空壳响应的断路器（若配置则按模型）
-        if self.circuit_breaker_threshold > 0 {
-            let cb_model = if self.circuit_breaker_per_model {
-                model
-            } else {
-                "global"
-            };
-            self.key_pool
-                .increment_circuit_breaker(key_str, cb_model, self.circuit_breaker_threshold)
-                .await;
-            if self
-                .key_pool
-                .check_circuit_breaker(key_str, cb_model, self.circuit_breaker_threshold)
-                .await
-            {
-                warn!(
-                    key = %mask_key(key_str),
-                    model = %model,
-                    threshold = self.circuit_breaker_threshold,
-                    "断路器触发：连续过多空壳响应；冷却 key"
-                );
-                self.key_pool.mark_bad(key_str, None).await;
-                self.metrics.inc_circuit_breaker_triggered();
-            }
-        }
-
-        // 空壳指标
-        let outcome = if can_retry { "first_shell" } else { "502" };
-        self.metrics
-            .inc_empty_shell_total(self.metrics_model(model), outcome);
-
-        if can_retry {
-            // 重试之间指数退避
-            if retry_attempt_already_done > 0 {
-                let backoff = self
-                    .empty_shell_retry_backoff_base_ms
-                    .saturating_mul(1u64 << retry_attempt_already_done.min(10))
-                    .min(self.empty_shell_retry_backoff_max_ms);
-                tokio::time::sleep(Duration::from_millis(backoff)).await;
-            }
-
-            // 重试尝试指标
-            self.metrics
-                .inc_empty_shell_retry_attempts_total(self.metrics_model(model));
-
-            // 决定本次重试的 max_tokens。首次上游调用已应用预 clamp（见
-            // `forward_upstream`），故当它仍空壳时每次重试都直降到已配置的
-            // `empty_shell_retry_max_tokens`（8192）——再应用同一预 clamp 上限只会复现
-            // 已失败的空壳。当该模型未配置预 clamp 时原始 max_tokens 是客户端所发，
-            // 故这首次 clamp 才引入预算缩减。
-            let retry_max_tokens = self.empty_shell_retry_max_tokens;
-
-            let clamped = clamp_max_tokens(request_body, retry_max_tokens);
-            let retry_body: bytes::Bytes = clamped.into();
-            warn!(
-                client_req_id = %client_req_id,
-                attempt = retry_attempt_already_done + 1,
-                max_tokens = retry_max_tokens,
-                req = %request_body_fingerprint(&retry_body),
-                "空壳软失败；以 clamp 后的 max_tokens 重试",
-            );
-            // S3：空壳重试前从该 key 的限流桶消费一个令牌，使重试不绕过
-            // per-key QPS。此前该路径直接 `send()`，从不消费令牌——一个被
-            // 上游限流的 key 能借空壳重试超出其配额、加剧 429。消费失败（桶
-            // 空且 token_wait_ms 内未补上）说明该 key 已撞限流天花板，继续打
-            // 它只会再收 429——跳过本次重试，直接外抛 502（fallback 与 budget
-            // 耗尽的既有分支一致）。
-            let got_token = self
-                .key_pool
-                .try_consume_token_for_key(key_str, self.token_wait_ms)
-                .await;
-            if !got_token {
-                warn!(
-                    client_req_id = %client_req_id,
-                    key = %mask_key(key_str),
-                    "空壳重试前 key 令牌桶空（限流天花板）；跳过重试、外抛 502"
-                );
-                self.metrics.inc_error();
-                return Err(AttemptError::Fatal(warp::reject::custom(BadGateway {
-                    msg: "Upstream empty-shell failure; key rate-limited, retry skipped".into(),
-                })));
-            }
-            let rebuild = self.build_upstream_request(
-                url,
-                method,
-                headers,
-                &retry_body,
-                key_str,
-                false, // shell responses are non-streaming compaction requests
-                true,  // retry_body is the JSON we re-serialized above + clamped
-            );
-            match rebuild.send().await {
-                Ok(resp) => {
-                    let resp_status = resp.status();
-                    let content_type = resp
-                        .headers()
-                        .get(req_header::CONTENT_TYPE)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
-                    let resp_headers: Vec<(String, Vec<u8>)> = resp
-                        .headers()
-                        .iter()
-                        .map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec()))
-                        .collect();
-                    debug!(
-                        client_req_id = %client_req_id,
-                        attempt = retry_attempt_already_done + 1,
-                        status = %resp_status,
-                        content_type = %content_type,
-                        url = %url,
-                        "空壳重试上游响应"
-                    );
-                    if resp_status.is_success() && self.synthesize_empty_choices {
-                        // 并发 guard 由 `handle_request` 帧所有；我们不把它穿进空壳
-                        // 重试递归（后者可能跨 pinned future 自借）。空壳失败重试指向
-                        // 同一模型、`max_tokens` 有界，故 worker 很快完成；若该 body 流
-                        // 式产出，槽在 `handle_request` 返回时释放、而非流末——一个已知
-                        // 轻微放宽，仅影响带已配置按模型上限的流式空壳重试（罕见：空壳是
-                        // GLM 行为、而该上限是为 nemotron-3-ultra 设的）。
-                        let mut no_guard: Option<ConcurrencyGuard> = None;
-                        let outcome = self
-                            .handle_success_maybe_synthesize(
-                                resp,
-                                resp_headers,
-                                resp_status,
-                                client_req_id,
-                                &mut no_guard,
-                                None,
-                            )
-                            .await
-                            .map_err(AttemptError::Fatal)?;
-                        return Ok(match outcome {
-                            SuccessOutcome::Response(resp) => {
-                                // 空壳重试成功：窄恢复——只清本 model 的熔断计数，
-                                // 不清其它 model 的（S4）。若用 `mark_good` 会清掉
-                                // 该 key 在别的 model 上正在累积的 CB 计数，使那条
-                                // per-(key,model) 断路器永远触不到阈值。
-                                self.key_pool
-                                    .mark_good_for_empty_shell_retry(key_str, model)
-                                    .await;
-                                // 记录空壳重试成功指标
-                                self.metrics
-                                    .inc_empty_shell_total(self.metrics_model(model), "retry_ok");
-                                AttemptResponse::Done(resp)
-                            }
-                            // 重试仍空壳——或许再重试、或许外抛 502。
-                            SuccessOutcome::ShellFailure { body } => {
-                                let _retry_shell_fp = shell_body_fingerprint(&body);
-                                let next_attempt = retry_attempt_already_done + 1;
-                                // 若还有更多空壳重试次数则递归。否则以
-                                // "retry_also_empty_shell" 外抛 502。
-                                if next_attempt < self.empty_shell_retry_attempts
-                                    && next_attempt + 1 < self.retry_config.max_retries
-                                {
-                                    return Box::pin(self.handle_empty_shell_failure(
-                                        body,
-                                        method,
-                                        url,
-                                        headers,
-                                        &retry_body,
-                                        model,
-                                        key_str,
-                                        body_summary,
-                                        client_req_id,
-                                        next_attempt,
-                                    ))
-                                    .await;
-                                }
-                                // 最后一次重试仍空壳——以正确 outcome 外抛 502。
-                                write_empty_shell_failure_log(
-                                    &body,
-                                    &retry_body,
-                                    client_req_id,
-                                    model,
-                                    key_str,
-                                    url,
-                                    body_summary,
-                                    "empty_choices_shell_retry",
-                                    next_attempt,
-                                    Some("empty_shell_retry_exhausted"),
-                                    None,
-                                );
-                                // 记录最终空壳指标
-                                self.metrics.inc_empty_shell_total(
-                                    self.metrics_model(model),
-                                    "retry_shell",
-                                );
-                                self.metrics.inc_error();
-                                return Ok(AttemptResponse::Done(empty_shell_bad_gateway(
-                                    request_body, // 用于 fingerprint 的原始请求 body
-                                    &body,        // 重试空壳 body
-                                    client_req_id,
-                                    Some((
-                                        self.empty_shell_retry_max_tokens,
-                                        next_attempt,
-                                        "retry_also_empty_shell",
-                                    )),
-                                )));
-                            }
-                        });
-                    }
-                    // 非 2xx 重试或合成被禁用：外抛 502。
-                    self.metrics.inc_error();
-                    return Ok(AttemptResponse::Done(empty_shell_bad_gateway(
-                        request_body,
-                        &shell_body,
-                        client_req_id,
-                        Some((
-                            self.empty_shell_retry_max_tokens,
-                            retry_attempt_already_done + 1,
-                            "retry_non_2xx_or_passthrough",
-                        )),
-                    )));
-                }
-                Err(e) => {
-                    warn!(client_req_id = %client_req_id, "空壳重试发送错误: {}", e);
-                    // 重试上网络错误：或许再重试、或许外抛 502。
-                    let next_attempt = retry_attempt_already_done + 1;
-                    if next_attempt < self.empty_shell_retry_attempts
-                        && next_attempt + 1 < self.retry_config.max_retries
-                    {
-                        return Box::pin(self.handle_empty_shell_failure(
-                            shell_body,
-                            method,
-                            url,
-                            headers,
-                            request_body,
-                            model,
-                            key_str,
-                            body_summary,
-                            client_req_id,
-                            next_attempt,
-                        ))
-                        .await;
-                    }
-                    // 最后一次重试或无更多预算：外抛 502。
-                    self.metrics.inc_error();
-                    return Ok(AttemptResponse::Done(empty_shell_bad_gateway(
-                        request_body,
-                        &shell_body,
-                        client_req_id,
-                        Some((
-                            self.empty_shell_retry_max_tokens,
-                            next_attempt,
-                            "retry_network_error",
-                        )),
-                    )));
-                }
-            }
-        }
-
-        // 无重试预算 / 重试被禁用：以真实原因外抛 502。`prompt_too_large` 已记入
-        // failure.log（retry_reason = `empty_shell_no_retry_prompt_too_large`）及上方
-        // warn!；HTTP body 的 `retry` 字段保留为 not-attempted，因未运行重试。
-        warn!(
-            client_req_id = %client_req_id,
-            "空壳软失败；外抛 502（重试被禁用或预算耗尽）",
-        );
-        self.metrics.inc_error(); // 空壳 502 也是错误，计入失败指标
-        Ok(AttemptResponse::Done(empty_shell_bad_gateway(
-            request_body,
-            &shell_body,
-            client_req_id,
-            None,
-        )))
-    }
-
-    /// 对上游 /v1/models 的轻量健康探测。上游在超时内以 2xx 响应则返回 true。
     async fn probe_upstream_health(&self) -> bool {
         let probe_url = format!("{}/v1/models", self.base_url);
         let timeout = Duration::from_secs(5);
@@ -4062,42 +2927,12 @@ impl Proxy {
 }
 
 // 自定义 rejection
-#[derive(Debug, Clone)]
-struct ServiceUnavailable {
-    msg: String,
-}
-#[derive(Debug, Clone)]
-struct BadGateway {
-    msg: String,
-}
-
-impl warp::reject::Reject for ServiceUnavailable {}
-impl warp::reject::Reject for BadGateway {}
-
-impl Reply for ServiceUnavailable {
-    fn into_response(self) -> warp::reply::Response {
-        warp::reply::with_status(self.msg, warp::http::StatusCode::SERVICE_UNAVAILABLE)
-            .into_response()
-    }
-}
-impl Reply for BadGateway {
-    fn into_response(self) -> warp::reply::Response {
-        warp::reply::with_status(self.msg, warp::http::StatusCode::BAD_GATEWAY).into_response()
-    }
-}
-// NOTE：此处曾有一个用于硬 400 校验路径（`max_tokens` / `reasoning_effort`）的
-// `BadRequest` reject 类型。这些路径在 2026-07 改为原地 body 规范化，故 handler 不再
-// 发射该 reject 类型。如将来又需硬 400 情形，可重新引入
-// `struct BadRequest { msg: String }`，并实现 `impl Reject` + `impl Reply`
-//（映射到 BAD_REQUEST）。
-
 #[cfg(test)]
 mod proxy_integration_tests {
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use warp::{Filter, Rejection, Reply};
     use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
 
     use crate::config::default_empty_shell_pre_clamp_max_tokens;
@@ -4108,7 +2943,7 @@ mod proxy_integration_tests {
     };
     use crate::key_pool::KeyPool;
     use crate::metrics::Metrics;
-    use crate::proxy::{InFlightGuard, NetworkBreaker, Proxy};
+    use crate::proxy::{InFlightGuard, NetworkBreaker};
     use std::sync::atomic::Ordering;
 
     // 进程级 guard：置一次，使本模块无任何集成测试写入用于生产诊断的磁盘
@@ -4142,79 +2977,31 @@ mod proxy_integration_tests {
         );
     }
 
-    /// `InFlightGuard` 幂等性：先 `release()` 再 `Drop` 必须正好减一次（不是
-    /// 两次——会少计 `in_flight`，最终向 u32::MAX 翻卷）。且第二次 `release()`
-    /// 是 no-op。
     #[tokio::test]
-    async fn in_flight_guard_release_then_drop_decrements_once() {
+    async fn lease_is_released_only_after_last_owner() {
         let cfg = test_config("https://example.test", 3, 60);
-        let metrics = Arc::new(Metrics::new());
-        let pool = Arc::new(KeyPool::new(&cfg, metrics));
-        for _ in 0..5 {
-            let handle = pool.acquire().await.expect("active key available");
-            let h_probe = handle.clone();
-            assert_eq!(h_probe.in_flight(), 1);
-            let mut guard = InFlightGuard::new(handle);
-            guard.release(); // happy/retry 路径上的显式 release
-            guard.release(); // 幂等——第二次不该再减
-            assert_eq!(
-                h_probe.in_flight(),
-                0,
-                "after release() in_flight should be 0; double-release must not undercount"
-            );
-            drop(guard); // 紧跟 release 的 Drop 必须是 no-op
-            assert_eq!(
-                h_probe.in_flight(),
-                0,
-                "Drop following release() must not further decrement; found {}",
-                h_probe.in_flight()
-            );
-        }
-        // sanity：N 次 acquire/release/drop 循环后计数器恰为 0，而非负/未翻卷
-        //（翻卷会表现为极大的 in_flight）。
-        let final_handle = pool.acquire().await.expect("still available");
-        let final_probe = final_handle.clone();
-        assert_eq!(
-            final_probe.in_flight(),
-            1,
-            "after acquire again in_flight=1, no accumulation from idempotency test"
-        );
-        drop(InFlightGuard::new(final_handle));
-        assert_eq!(final_probe.in_flight(), 0);
+        let pool = KeyPool::new(&cfg, Arc::new(Metrics::new()));
+        let handle = pool.acquire().await.unwrap();
+        let guard = Arc::new(InFlightGuard::new(handle.clone()));
+        let lease = guard.clone();
+        drop(guard);
+        assert_eq!(handle.in_flight(), 1);
+        drop(lease);
+        assert_eq!(handle.in_flight(), 0);
     }
 
-    /// `InFlightGuard::swap`：切到一个新 handle 必须 release 旧的、adopt 新的
-    ///（新的 acquire 已经撞过自己的计数器）。这兜住重试切换点
-    ///（`key_guard.swap(next)`）。
     #[tokio::test]
-    async fn in_flight_guard_swap_releases_old_and_adopts_new() {
+    async fn replacing_lease_releases_previous_load() {
         let cfg = test_config("https://example.test", 3, 60);
-        let metrics = Arc::new(Metrics::new());
-        let pool = Arc::new(KeyPool::new(&cfg, metrics));
-        // 两个 handle 共享同一 key 的 in_flight Arc（都是 "fake-key" 那个
-        // KeyStateHandle 的 clone）；每次 acquire +1。
-        let h1 = pool.acquire().await.unwrap();
-        let h1_probe = h1.clone();
-        let h2 = pool.acquire().await.unwrap();
-        let h2_probe = h2.clone();
-        assert_eq!(h1_probe.in_flight(), 2, "two acquires → in_flight=2");
-        let mut guard = InFlightGuard::new(h1); // guard 拥有第一个 inc
-                                                // swap：release 旧的（in_flight 2→1），adopt 新的（其 inc 已算过）
-        guard.swap(h2);
-        assert_eq!(
-            h1_probe.in_flight(),
-            1,
-            "swap must release the old handle (2→1)"
-        );
-        // 不显式 release 直接 Drop：Drop adopt 新 handle 的 dec
+        let pool = KeyPool::new(&cfg, Arc::new(Metrics::new()));
+        let handle = pool.acquire().await.unwrap();
+        let mut guard = InFlightGuard::new(handle.clone());
+        let next = pool.acquire().await.unwrap();
+        assert_eq!(handle.in_flight(), 2);
+        drop(std::mem::replace(&mut guard, InFlightGuard::new(next)));
+        assert_eq!(handle.in_flight(), 1);
         drop(guard);
-        assert_eq!(
-            h1_probe.in_flight(),
-            0,
-            "Drop of the swapped-in guard must decrement the new handle → 0"
-        );
-        // 两个 probe 读的是同一个 Arc 计数器
-        assert_eq!(h2_probe.in_flight(), 0);
+        assert_eq!(handle.in_flight(), 0);
     }
 
     fn test_config(base_url: &str, max_retries: u32, request_timeout: u64) -> Config {
@@ -4259,6 +3046,8 @@ mod proxy_integration_tests {
                 max_key_switches: 3,
             },
             model_aliases: std::collections::HashMap::new(),
+            model_fallbacks: Default::default(),
+            model_fallback_timeout_seconds: 0,
             allow_local_base_url: false,
             auth: AuthConfig::default(),
             inject_stream_usage: true,
@@ -4295,145 +3084,15 @@ mod proxy_integration_tests {
     }
 
     async fn start_proxy(config: Config) -> SocketAddr {
-        let metrics = Arc::new(Metrics::new());
-        let key_pool = Arc::new(KeyPool::new(&config, metrics.clone()));
-        let proxy = Proxy::new(
-            config.base_url.clone(),
-            key_pool,
-            metrics,
-            config.request_timeout_seconds,
-            config.request_timeout_streaming_seconds,
-            config.retry.clone(),
-            config.rate_limiter.token_wait_ms,
-            config.model_aliases.clone(),
-            config.inject_stream_usage,
-            config.synthesize_empty_choices,
-            config.retry_on_empty_shell,
-            config.empty_shell_retry_max_tokens,
-            config.empty_shell_retry_attempts,
-            config.empty_shell_probe_before_retry,
-            config.empty_shell_retry_backoff_base_ms,
-            config.empty_shell_retry_backoff_max_ms,
-            config.empty_shell_pre_clamp_max_tokens.clone(),
-            config.empty_shell_no_retry_prompt_tokens,
-            config.request_max_prompt_tokens,
-            config.request_max_prompt_tokens_per_model.clone(),
-            crate::proxy::EstPromptCosts {
-                image_cost: config.est_image_token_cost,
-                audio_token_per_kb: config.est_audio_token_per_kb,
-                audio_token_cap: config.est_audio_token_cap,
-                unknown_part_cap: config.est_unknown_part_token_cap,
-            },
-            config.circuit_breaker_threshold,
-            config.circuit_breaker_per_model,
-            config.retry_on_503,
-            config.probe_before_503_retry,
-            config.retry_on_500,
-            config.max_tokens_max,
-            config.concurrency_limit_per_model.clone(),
-            config.concurrency_queue_timeout_ms,
-            config.upstream_connect_timeout_secs,
-            config.upstream_pool_idle_timeout_secs,
-            config.retry_jitter_ms,
-            config.network_breaker_threshold,
-            config.network_breaker_window_secs,
-        );
-
-        let proxy_route = warp::path::full()
-            .map(|p: warp::path::FullPath| p.as_str().to_string())
-            .and(warp::method())
-            .and(warp::header::headers_cloned())
-            .and(warp::body::bytes())
-            .and(warp::addr::remote())
-            .and_then({
-                let proxy = proxy.clone();
-                move |path: String, method, headers, body, remote| {
-                    let proxy = proxy.clone();
-                    async move {
-                        proxy
-                            .handle_request(path, method, headers, body, remote)
-                            .await
-                    }
-                }
-            })
-            .recover(recover_rejection);
-
-        let (addr, server) =
-            warp::serve(proxy_route).bind_ephemeral("127.0.0.1:0".parse::<SocketAddr>().unwrap());
-        tokio::spawn(server);
-        addr
+        start_proxy_with_pool(config).await.0
     }
 
-    /// `start_proxy` 的变体：同时返回共享的 `KeyPool` handle，让测试能在请求
-    /// 之后检查池子的 key 状态。
     async fn start_proxy_with_pool(config: Config) -> (SocketAddr, Arc<KeyPool>) {
-        let metrics = Arc::new(Metrics::new());
-        let key_pool = Arc::new(KeyPool::new(&config, metrics.clone()));
-        let proxy = Proxy::new(
-            config.base_url.clone(),
-            key_pool.clone(),
-            metrics,
-            config.request_timeout_seconds,
-            config.request_timeout_streaming_seconds,
-            config.retry.clone(),
-            config.rate_limiter.token_wait_ms,
-            config.model_aliases.clone(),
-            config.inject_stream_usage,
-            config.synthesize_empty_choices,
-            config.retry_on_empty_shell,
-            config.empty_shell_retry_max_tokens,
-            config.empty_shell_retry_attempts,
-            config.empty_shell_probe_before_retry,
-            config.empty_shell_retry_backoff_base_ms,
-            config.empty_shell_retry_backoff_max_ms,
-            config.empty_shell_pre_clamp_max_tokens.clone(),
-            config.empty_shell_no_retry_prompt_tokens,
-            config.request_max_prompt_tokens,
-            config.request_max_prompt_tokens_per_model.clone(),
-            crate::proxy::EstPromptCosts {
-                image_cost: config.est_image_token_cost,
-                audio_token_per_kb: config.est_audio_token_per_kb,
-                audio_token_cap: config.est_audio_token_cap,
-                unknown_part_cap: config.est_unknown_part_token_cap,
-            },
-            config.circuit_breaker_threshold,
-            config.circuit_breaker_per_model,
-            config.retry_on_503,
-            config.probe_before_503_retry,
-            config.retry_on_500,
-            config.max_tokens_max,
-            config.concurrency_limit_per_model.clone(),
-            config.concurrency_queue_timeout_ms,
-            config.upstream_connect_timeout_secs,
-            config.upstream_pool_idle_timeout_secs,
-            config.retry_jitter_ms,
-            config.network_breaker_threshold,
-            config.network_breaker_window_secs,
-        );
-
-        let proxy_route = warp::path::full()
-            .map(|p: warp::path::FullPath| p.as_str().to_string())
-            .and(warp::method())
-            .and(warp::header::headers_cloned())
-            .and(warp::body::bytes())
-            .and(warp::addr::remote())
-            .and_then({
-                let proxy = proxy.clone();
-                move |path: String, method, headers, body, remote| {
-                    let proxy = proxy.clone();
-                    async move {
-                        proxy
-                            .handle_request(path, method, headers, body, remote)
-                            .await
-                    }
-                }
-            })
-            .recover(recover_rejection);
-
+        let state = crate::AppState::new(config);
         let (addr, server) =
-            warp::serve(proxy_route).bind_ephemeral("127.0.0.1:0".parse::<SocketAddr>().unwrap());
+            warp::serve(crate::build_routes(&state)).bind_ephemeral(([127, 0, 0, 1], 0));
         tokio::spawn(server);
-        (addr, key_pool)
+        (addr, state.key_pool)
     }
 
     /// 回归（failure.log 2026-09-23 爆发）：网络错误（connect timeout / EOF）
@@ -5411,16 +4070,6 @@ mod proxy_integration_tests {
         );
     }
 
-    async fn recover_rejection(err: Rejection) -> Result<impl Reply, Rejection> {
-        if let Some(e) = err.find::<super::BadGateway>().cloned() {
-            return Ok(e.into_response());
-        }
-        if let Some(e) = err.find::<super::ServiceUnavailable>().cloned() {
-            return Ok(e.into_response());
-        }
-        Err(err)
-    }
-
     #[tokio::test]
     async fn request_timeout_covers_response_delay() {
         let mock_server = MockServer::start().await;
@@ -5440,7 +4089,7 @@ mod proxy_integration_tests {
             .await
             .unwrap();
 
-        assert_eq!(resp.status(), 502);
+        assert_eq!(resp.status(), 504);
     }
 
     /// 上游返回 503 且 `error.code` 为数字（NVIDIA 真实形态），非流式。
@@ -6690,7 +5339,8 @@ mod usage_accounting_tests {
             !fp.contains("QQQQQ"),
             "base64 payload must not leak into fp: {fp}"
         );
-        // 仍带 role + 一段有封顶的文本片段
+        assert!(!fp.contains("describe this"));
+        // 只保留标准角色名
         assert!(fp.contains("role=user"), "missing role in: {fp}");
         // est_prompt_tokens 必须是多模态粗粒度估算：image 1500 +
         // audio ((40000/1024)*16 = 608，< 封顶 10000) = 2108 + 一点 text/4。
@@ -6742,6 +5392,7 @@ mod usage_accounting_tests {
             metrics: Arc::new(Metrics::new()),
             carry: String::new(),
             feed_buf: Vec::new(),
+            first_text: None,
             usage: None,
             saw_choices: false,
             saw_empty_choices: false,
@@ -6779,6 +5430,7 @@ mod usage_accounting_tests {
             metrics: Arc::new(Metrics::new()),
             carry: String::new(),
             feed_buf: Vec::new(),
+            first_text: None,
             usage: None,
             saw_choices: false,
             saw_empty_choices: false,
@@ -6828,6 +5480,7 @@ mod usage_accounting_tests {
             metrics: Arc::new(Metrics::new()),
             carry: String::new(),
             feed_buf: Vec::new(),
+            first_text: None,
             usage: None,
             saw_choices: false,
             saw_empty_choices: false,
@@ -6949,8 +5602,8 @@ mod usage_accounting_tests {
 
     /// 请求指纹必须呈现会影响 NVIDIA 对 GLM 类模型软拒绝的那些字段：
     /// `max_tokens`、`stream`、消息条数、粗略 prompt-token 估算、
-    /// `temperature`/`top_p`/`reasoning_effort`、以及 `tools`——外加首/末
-    /// message 的 role 预览。绝不记录完整 transcript；预览封顶 120 字符。
+    /// `temperature`/`top_p`/`reasoning_effort`、以及 `tools` 数量。
+    /// 只记录白名单内的角色、选项与内容块计数。
     #[test]
     fn request_body_fingerprint_captures_key_fields() {
         let body = bytes::Bytes::from(

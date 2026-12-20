@@ -2,16 +2,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::config::Config;
 use crate::metrics::Metrics;
 
 /// 对 API key 做掩码以便展示：前 4 个字符 + "***" + 后 4 个字符。
-/// 若 key 少于 8 个字符，则返回 "***"。
+/// 若 key 不超过 8 个字符，则返回 "***"。
 pub fn mask_key(key: &str) -> String {
     let chars: Vec<char> = key.chars().collect();
-    if chars.len() < 8 {
+    if chars.len() <= 8 {
         return "***".to_string();
     }
     let first: String = chars.iter().take(4).collect();
@@ -70,7 +70,18 @@ pub struct InnerKeyState {
     /// 熔断器使用的连续空壳/504 响应计数。
     /// 若 circuit_breaker_per_model 为 true，按 model 维度分别计数；
     /// 否则使用 "global" 这个 key。
-    pub circuit_breaker_failures: std::collections::HashMap<String, u32>,
+    pub circuit_breaker_failures: HashMap<String, u32>,
+    model_cooldowns: HashMap<String, Instant>,
+}
+
+impl InnerKeyState {
+    fn available_for(&self, model: &str) -> bool {
+        matches!(self.state, KeyState::Active)
+            && self
+                .model_cooldowns
+                .get(model)
+                .is_none_or(|until| *until <= Instant::now())
+    }
 }
 
 /// 全局单调自增的句柄 ID 分配器。不能复用 Arc 指针作身份：运行时删/加 key
@@ -242,13 +253,25 @@ impl KeyStateHandle {
     /// 在截止时间前消费成功返回 `true`；截止时间到仍未成功返回 `false`。
     /// 调用方在收到 `false` 时应丢弃该 key 句柄并去获取另一个。
     pub async fn try_consume_token(&self, timeout_ms: u64) -> bool {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-        let guard = self.inner.read().await;
-        guard
-            .bucket
-            .consume_with_timeout(1.0, deadline)
-            .await
-            .is_ok()
+        self.try_consume_for("", timeout_ms).await
+    }
+
+    pub(crate) async fn try_consume_for(&self, model: &str, timeout_ms: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            let wait = {
+                let state = self.inner.read().await;
+                if !state.available_for(model) {
+                    return false;
+                }
+                state.bucket.consume_or_wait(1.0).await
+            };
+            // 等待时释放密钥状态锁，让其他请求的 429 和熔断能立即生效。
+            let Err(delay) = wait else { return true };
+            if !wait_for_refill(delay, deadline).await {
+                return false;
+            }
+        }
     }
 
     /// 该 key 桶中当前可用令牌数（用于打分计算）。
@@ -288,6 +311,15 @@ pub struct TokenBucket {
 pub enum ConsumeError {
     /// 当前桶中令牌数少于请求数量。
     NotEnough,
+}
+
+async fn wait_for_refill(delay: Duration, deadline: Instant) -> bool {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() || delay == Duration::MAX {
+        return false;
+    }
+    tokio::time::sleep(delay.min(remaining)).await;
+    true
 }
 
 impl TokenBucket {
@@ -352,6 +384,12 @@ impl TokenBucket {
     /// （随刷新补充一起原子地扣除令牌）；否则返回 `Err(NotEnough)` —— 调用方
     /// 应当等待或切换到另一个 key。
     pub async fn try_consume(&self, tokens: f64) -> Result<(), ConsumeError> {
+        self.consume_or_wait(tokens)
+            .await
+            .map_err(|_| ConsumeError::NotEnough)
+    }
+
+    async fn consume_or_wait(&self, tokens: f64) -> Result<(), Duration> {
         if tokens <= 0.0 {
             return Ok(());
         }
@@ -368,7 +406,9 @@ impl TokenBucket {
             self.store_approx(st.0);
             return Ok(());
         }
-        Err(ConsumeError::NotEnough)
+        self.store_approx(st.0);
+        let delay = (tokens - st.0) / self.refill_per_sec;
+        Err(Duration::try_from_secs_f64(delay).unwrap_or(Duration::MAX))
     }
 
     /// 消费 `tokens` 个令牌，最多等待到 `deadline`。成功返回 `Ok(())`，
@@ -378,55 +418,12 @@ impl TokenBucket {
         tokens: f64,
         deadline: Instant,
     ) -> Result<(), ConsumeError> {
-        if tokens <= 0.0 {
-            return Ok(());
-        }
-        if self.refill_per_sec <= 0.0 {
-            // 不补充：尝试一次就放弃。
-            return self.try_consume(tokens).await;
-        }
-        loop {
-            // 快速路径：刷新补充 + 检查。
-            {
-                let mut st = self.state.lock().await;
-                {
-                    let (toks, last) = &mut *st;
-                    self.refill_locked(toks, last);
-                }
-                if st.0 >= tokens {
-                    st.0 -= tokens;
-                    self.store_approx(st.0);
-                    return Ok(());
-                }
-                let need = tokens - st.0;
-                drop(st);
-                // 假如没人再消费，还要等多久才能凑够？
-                let wait_secs = need / self.refill_per_sec;
-                let now = Instant::now();
-                let target = now + Duration::from_secs_f64(wait_secs);
-                if target > deadline {
-                    // 会超过截止时间 —— 不必睡满整个间隔，直接睡到截止时间
-                    // 再做一次最终检查（可能有别的消费者留下了令牌）。
-                    if deadline > now {
-                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
-                    }
-                    // 最终尝试。
-                    let mut st = self.state.lock().await;
-                    {
-                        let (toks, last) = &mut *st;
-                        self.refill_locked(toks, last);
-                    }
-                    if st.0 >= tokens {
-                        st.0 -= tokens;
-                        self.store_approx(st.0);
-                        return Ok(());
-                    }
-                    return Err(ConsumeError::NotEnough);
-                }
-                // 睡到预计凑够的时刻，然后在锁下重新检查再循环。
-                tokio::time::sleep_until(tokio::time::Instant::from_std(target)).await;
+        while let Err(delay) = self.consume_or_wait(tokens).await {
+            if !wait_for_refill(delay, deadline).await {
+                return Err(ConsumeError::NotEnough);
             }
         }
+        Ok(())
     }
 
     /// 尝试消费 `tokens` 个令牌，等待直到令牌足够。仅为兼容旧测试而保留；
@@ -508,7 +505,8 @@ fn make_handle(config: &Config, key_str: &str) -> KeyStateHandle {
             fail_count: 0,
             last_success: None,
             bucket,
-            circuit_breaker_failures: std::collections::HashMap::new(),
+            circuit_breaker_failures: HashMap::new(),
+            model_cooldowns: HashMap::new(),
         })),
         id: NEXT_HANDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -569,69 +567,124 @@ impl KeyPool {
     /// 而非归零），白白浪费一个槽位和一次令牌消费尝试。没有活跃且未被排除的
     /// key 时返回 `None`。
     pub async fn acquire_excluding(&self, exclude_hashes: &[u64]) -> Option<KeyStateHandle> {
+        self.acquire_for("", exclude_hashes).await
+    }
+
+    pub(crate) async fn acquire_for(
+        &self,
+        model: &str,
+        exclude_hashes: &[u64],
+    ) -> Option<KeyStateHandle> {
         let handles: Vec<KeyStateHandle> = {
             let read_guard = self.inner.read().await;
             read_guard.values().cloned().collect()
         };
 
-        // ── 收集活跃 key 并计算打分 ────────────────────────────────────
-        struct Candidate {
-            handle: KeyStateHandle,
-            score: f64,
-        }
-        const IN_FLIGHT_PENALTY: f64 = 0.15;
-        let mut candidates: Vec<Candidate> = Vec::new();
+        // 一次扫描选最高分，同分时用蓄水池抽样，避免对整个池排序。
+        let mut best = None;
+        let mut best_score = f64::NEG_INFINITY;
+        let mut ties = 0usize;
         for handle in handles {
-            // 跳过调用方显式排除的 key（本请求已试过）。identity 是共享的
-            // `inner` Arc 指针，在句柄克隆之间保持稳定。
-            if !exclude_hashes.is_empty() && exclude_hashes.contains(&handle.identity()) {
+            if exclude_hashes.contains(&handle.identity()) {
                 continue;
             }
             let guard = handle.inner.read().await;
-            let is_active = matches!(guard.state, KeyState::Active);
-            if !is_active {
+            if !guard.available_for(model) {
                 continue;
             }
-            // 在读锁内计算打分，以尽量减少锁竞争。
-            //
-            // 打分用近似的可用令牌（`approx_available_tokens`，一次 relaxed
-            // atomic load），**不**取 `TokenBucket` 内部那两把 async 锁。打分
-            // 只需要"哪个 key 更满"的粗排，近似快照足矣；精确令牌消费路径
-            //（`try_consume_token`）独立保证限流正确性。在大池下这把每请求的
-            // N×2 把锁降到 N 次 relaxed load。
-            let available = guard.bucket.approx_available_tokens();
-            let capacity = guard.bucket.capacity;
-            let in_flight = handle.in_flight.load(std::sync::atomic::Ordering::Relaxed) as f64;
-            let w = guard.weight as f64;
+            let score = guard.bucket.approx_available_tokens() / guard.bucket.capacity.max(1.)
+                - handle.in_flight() as f64 * 0.15 / guard.weight.max(1) as f64;
             drop(guard);
+            if score > best_score {
+                best_score = score;
+                ties = 1;
+                best = Some(handle);
+            } else if score == best_score {
+                ties += 1;
+                if fastrand::usize(..ties) == 0 {
+                    best = Some(handle);
+                }
+            }
+        }
+        if let Some(handle) = &best {
+            handle.inc_in_flight();
+        }
+        best
+    }
 
-            let token_ratio = if capacity > 0.0 {
-                available / capacity
-            } else {
-                0.0
+    /// 返回池中最早的可重试时间。密钥和模型两种冷却必须同时到期。
+    pub(crate) async fn retry_after(&self, model: &str) -> Option<u64> {
+        let handles: Vec<_> = self.inner.read().await.values().cloned().collect();
+        let now = Instant::now();
+        let mut earliest = None;
+        for handle in handles {
+            let state = handle.inner.read().await;
+            let ready = match state.state {
+                KeyState::Expired => continue,
+                KeyState::Disabled { ready_at } | KeyState::Cooling { ready_at } => ready_at,
+                KeyState::Active => now,
             };
-            let score = token_ratio - in_flight * IN_FLIGHT_PENALTY * (1.0 / w.max(1.0));
-            candidates.push(Candidate { handle, score });
+            let until = state
+                .model_cooldowns
+                .get(model)
+                .copied()
+                .unwrap_or(now)
+                .max(ready);
+            let delay = until.saturating_duration_since(now).as_secs_f64().ceil() as u64;
+            earliest = Some(earliest.map_or(delay, |prev: u64| prev.min(delay)));
         }
-        if candidates.is_empty() {
-            return None;
-        }
+        earliest.map(|t| t.max(1))
+    }
 
-        // ── 取最高分，同分随机打破 ─────────────────────────────────────
-        candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
-        let best_score = candidates[0].score;
-        let top_n = candidates
-            .iter()
-            .take_while(|c| c.score == best_score)
-            .count();
-        let idx = if top_n > 1 {
-            fastrand::usize(..top_n)
-        } else {
-            0
-        };
-        let chosen = &candidates[idx].handle;
-        chosen.inc_in_flight();
-        Some(chosen.clone())
+    pub(crate) async fn all_active_blocked_for(&self, model: &str) -> bool {
+        let handles: Vec<_> = self.inner.read().await.values().cloned().collect();
+        let mut any = false;
+        for handle in handles {
+            let state = handle.inner.read().await;
+            if matches!(state.state, KeyState::Active) {
+                if state.available_for(model) {
+                    return false;
+                }
+                any = true;
+            }
+        }
+        any
+    }
+
+    pub(crate) async fn record_model_failure(&self, handle: &KeyStateHandle, model: &str) -> bool {
+        let threshold = self.config.circuit_breaker_threshold;
+        if threshold == 0 {
+            return false;
+        }
+        if !self.config.circuit_breaker_per_model {
+            if handle.increment_circuit_breaker("global", threshold).await {
+                self.mark_bad(&handle.key().await, None).await;
+                return true;
+            }
+            return false;
+        }
+        let mut state = handle.inner.write().await;
+        if state
+            .model_cooldowns
+            .get(model)
+            .is_some_and(|until| *until > Instant::now())
+        {
+            return false;
+        }
+        let failures = state
+            .circuit_breaker_failures
+            .entry(model.to_owned())
+            .or_default();
+        *failures = failures.saturating_add(1);
+        if *failures < threshold {
+            return false;
+        }
+        state.circuit_breaker_failures.remove(model);
+        state.model_cooldowns.insert(
+            model.to_owned(),
+            Instant::now() + Duration::from_secs(self.config.cooldown.base_seconds),
+        );
+        true
     }
 
     /// 获取当前处于 Cooling 状态的所有 key（用于坏 key 恢复）。
@@ -796,7 +849,14 @@ impl KeyPool {
 
     /// 成功的健康探测后，重新激活一个此前被禁用的 key。
     pub async fn recover_disabled(&self, key_str: &str) {
-        self.mark_good(key_str).await;
+        let handle = self.inner.read().await.get(key_str).cloned();
+        if let Some(handle) = handle {
+            let mut state = handle.inner.write().await;
+            if matches!(state.state, KeyState::Disabled { .. }) {
+                state.state = KeyState::Active;
+                state.fail_count = 0;
+            }
+        }
     }
 
     /// 把一个 key 永久标记为 `Expired`（健康探测连续 401 确诊，即 key 已
@@ -828,8 +888,29 @@ impl KeyPool {
         true
     }
 
-    /// 按状态统计 key 数量 —— 用于 Prometheus gauge。
-    /// 返回 `(active, cooling, disabled, expired)`。
+    pub(crate) async fn in_flight_total(&self) -> u64 {
+        self.inner
+            .read()
+            .await
+            .values()
+            .map(|h| h.in_flight() as u64)
+            .sum()
+    }
+
+    /// 显式更新配置的密钥清单时，以配置为准。保留未删除密钥的所有状态。
+    pub(crate) async fn reconcile(&self, keys: &[String]) {
+        let wanted: std::collections::HashSet<_> = keys.iter().collect();
+        let mut pool = self.inner.write().await;
+        pool.retain(|key, _| wanted.contains(key));
+        for key in keys {
+            pool.entry(key.clone())
+                .or_insert_with(|| make_handle(&self.config, key));
+        }
+        drop(pool);
+        self.refresh_metrics().await;
+    }
+
+    /// 返回 (active, cooling, disabled, expired)。
     pub async fn count_states(&self) -> (i64, i64, i64, i64) {
         let handles: Vec<KeyStateHandle> = {
             let read_guard = self.inner.read().await;
@@ -862,53 +943,27 @@ impl KeyPool {
         }
     }
 
-    /// 将 key 标记为正常（请求成功）。所有复位在**一把写锁**内完成，
-    /// 避免热路径上 4 次串行 async 写锁获取。
+    /// 迟到的成功不覆盖并发请求更新过的冷却、禁用或过期状态。
     pub async fn mark_good(&self, key_str: &str) {
-        let read_guard = self.inner.read().await;
-        if let Some(handle) = read_guard.get(key_str) {
-            let handle = handle.clone();
-            drop(read_guard);
-            {
-                let mut guard = handle.inner.write().await;
-                guard.state = KeyState::Active;
-                guard.weight = 1;
-                guard.fail_count = 0;
-                guard.circuit_breaker_failures.clear();
-            }
-            debug!(key = %mask_key(key_str), "将 key 标记为正常（active）");
-            let _ = self.pub_notifier.send(handle);
-        }
-        // gauge 刷新推迟到 cool_down_task（参见 mark_failure 的说明）。
+        self.mark_model_good(key_str, "global").await;
     }
 
-    /// 空壳重试成功后的窄恢复：把 key 置 Active、重置 weight/fail，但**只清
-    /// 本 model 的熔断计数**，不清其它 model 的。
-    ///
-    /// 之所以和 `mark_good` 分开：空壳路径在 `increment_circuit_breaker` 时只
-    /// 累加**本 model** 的计数（见 `proxy.rs` 的 `cb_model`）；若恢复后用
-    /// `mark_good` → `reset_all_circuit_breakers()`，会把**别的 model** 的计数
-    /// 一并清掉，于是该 key 在 model A 上的 CB（默认阈值 3 的 per-(key,model)
-    /// 断路器）会因为一次 model B 的空壳重试成功而被抹平、永远触不到阈值——
-    /// 这是 S4 的根因。这里只抹本次重试对应的 model。
-    pub async fn mark_good_for_empty_shell_retry(&self, key_str: &str, model: &str) {
-        let read_guard = self.inner.read().await;
-        if let Some(handle) = read_guard.get(key_str) {
-            let handle = handle.clone();
-            drop(read_guard);
-            {
-                let mut guard = handle.inner.write().await;
-                guard.state = KeyState::Active;
-                guard.weight = 1;
-                guard.fail_count = 0;
-                guard.circuit_breaker_failures.remove(model); // 只清本 model 的熔断计数
+    pub async fn mark_model_good(&self, key_str: &str, model: &str) {
+        let handle = self.inner.read().await.get(key_str).cloned();
+        if let Some(handle) = handle {
+            let mut state = handle.inner.write().await;
+            if !matches!(state.state, KeyState::Active) {
+                return;
             }
-            debug!(
-                key = %mask_key(key_str),
-                model = %model,
-                "空壳重试成功，窄恢复（只清本 model 的熔断计数）"
-            );
-            let _ = self.pub_notifier.send(handle);
+            state.fail_count = 0;
+            state.weight = 1;
+            state.last_success = Some(Instant::now());
+            let scope = if self.config.circuit_breaker_per_model {
+                model
+            } else {
+                "global"
+            };
+            state.circuit_breaker_failures.remove(scope);
         }
     }
 
@@ -938,6 +993,9 @@ impl KeyPool {
             // 较短冷却被后写、违背"绝不缩短"不变式。
             let applied_delay = {
                 let mut guard = handle.inner.write().await;
+                if matches!(guard.state, KeyState::Expired) {
+                    return;
+                }
                 let prev_ready_at = match guard.state {
                     KeyState::Cooling { ready_at } => Some(ready_at),
                     _ => None,
@@ -1142,6 +1200,9 @@ impl KeyPool {
                 "available_tokens": guard.bucket.available_tokens().await,
                 "last_success_secs_ago": last_success_secs,
                 "circuit_breaker_failures": guard.circuit_breaker_failures,
+                "model_cooldowns": guard.model_cooldowns.iter().filter_map(|(model,deadline)|
+                    deadline.checked_duration_since(now).map(|left|(model,left.as_secs_f64().ceil() as u64))
+                ).collect::<HashMap<_,_>>(),
             }));
         }
         out
@@ -1182,7 +1243,8 @@ impl KeyPool {
             let mut to_update = Vec::new();
             for (key_str, handle) in handles {
                 let expired = {
-                    let guard = handle.inner.read().await;
+                    let mut guard = handle.inner.write().await;
+                    guard.model_cooldowns.retain(|_, until| *until > now);
                     match guard.state {
                         KeyState::Cooling { ready_at } if now >= ready_at => true,
                         KeyState::Disabled { ready_at } if now >= ready_at => true,
@@ -1278,6 +1340,8 @@ mod retry_state_machine_tests {
             request_timeout_streaming_seconds: 0,
             retry: crate::config::RetryConfig::default(),
             model_aliases: std::collections::HashMap::new(),
+            model_fallbacks: Default::default(),
+            model_fallback_timeout_seconds: 0,
             allow_local_base_url: false,
             auth: AuthConfig::default(),
             inject_stream_usage: true,
@@ -1533,6 +1597,7 @@ mod mask_key_tests {
     fn short_key_returns_masked_placeholder() {
         assert_eq!(mask_key("abc"), "***");
         assert_eq!(mask_key("abcdefg"), "***");
+        assert_eq!(mask_key("abcdefgh"), "***");
     }
 
     #[test]
@@ -1586,6 +1651,8 @@ mod score_selection_tests {
             request_timeout_streaming_seconds: 0,
             retry: crate::config::RetryConfig::default(),
             model_aliases: std::collections::HashMap::new(),
+            model_fallbacks: Default::default(),
+            model_fallback_timeout_seconds: 0,
             allow_local_base_url: false,
             auth: AuthConfig::default(),
             inject_stream_usage: true,
@@ -1651,6 +1718,20 @@ mod score_selection_tests {
         assert_eq!(h_inner.in_flight(), 1, "acquire must inc in_flight");
         handle_ref.dec_in_flight();
         assert_eq!(h_inner.in_flight(), 0, "dec_in_flight must restore");
+    }
+
+    #[tokio::test]
+    async fn token_wait_does_not_block_a_new_cooldown() {
+        let pool = build_pool_with_keys(&["k1"], 5.0, 1);
+        let handle = pool.acquire().await.unwrap();
+        assert!(handle.try_consume_token(0).await);
+        let mut wait = Box::pin(handle.try_consume_token(1000));
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        tokio::time::timeout(Duration::from_millis(100), pool.mark_bad("k1", Some(1)))
+            .await
+            .expect("cooldown must not wait for the bucket");
+        assert!(!wait.await);
+        handle.dec_in_flight();
     }
 
     #[tokio::test]
@@ -1880,7 +1961,7 @@ mod score_selection_tests {
     /// key 在别的 model 上正在累积的 CB 计数一并抹平——于是 per-(key,model)
     /// 断路器对"间歇空壳但重试能恢复"的 key 永远触不到阈值。
     #[tokio::test]
-    async fn mark_good_for_empty_shell_retry_clears_only_that_model_cb() {
+    async fn mark_model_good_clears_only_that_model_cb() {
         let pool = build_pool_with_keys(&["k1"], 100.0, 10);
         // 两个 model 各累两次 CB（达到默认阈值 3 的 2/3）。
         pool.increment_circuit_breaker("k1", "z-ai/glm-5.2", 3)
@@ -1901,8 +1982,7 @@ mod score_selection_tests {
             );
         }
         // 空壳重试成功——只清本 model（glm）。
-        pool.mark_good_for_empty_shell_retry("k1", "z-ai/glm-5.2")
-            .await;
+        pool.mark_model_good("k1", "z-ai/glm-5.2").await;
         let h = pool.inner.read().await.get("k1").cloned().unwrap();
         let g = h.inner.read().await;
         assert!(
@@ -1999,6 +2079,8 @@ mod runtime_key_tests {
             request_timeout_streaming_seconds: 0,
             retry: crate::config::RetryConfig::default(),
             model_aliases: std::collections::HashMap::new(),
+            model_fallbacks: Default::default(),
+            model_fallback_timeout_seconds: 0,
             allow_local_base_url: false,
             auth: AuthConfig::default(),
             inject_stream_usage: true,

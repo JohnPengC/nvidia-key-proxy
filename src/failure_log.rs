@@ -8,8 +8,9 @@
 //!
 //! 跨版本保持稳定的字段：
 //!   ts, req_id, client_req_id, endpoint, method, model, key, status,
-//!   category, detail, body_excerpt, body_summary, upstream_url,
+//!   category, upstream_url,
 //!   retry_attempt, retry_reason, error_kind
+//! 仅 FAILURE_LOG_INCLUDE_DETAILS=1 记录 detail、body_excerpt 和 body_summary。
 //!
 //! 轮转：文件默认无限增长，除非设了 `FAILURE_LOG_MAX_BYTES`（对*当前*
 //! 文件的字节上限）。当某行写入会让当前文件超过上限时，先把现有文件 rollover
@@ -34,16 +35,12 @@ fn write_line(file: &mut File, line: &str) -> std::io::Result<()> {
     file.write_all(b"\n")
 }
 
-/// 失败日志的异步写入后台。收到序列化行 → 写入 + flush，独占地轮转/回滚。
-/// 使用 `std::sync::Mutex`（而非持锁跨 await）：整个 write_failure 体现在
-/// channel send 上，是无锁操作，对业务协程透明——不会阻塞 tokio worker
-///（刷盘/轮转在专用线程上）。此前写 failure.log 的实现把 `writeln!` +
-/// `flush()` 跑在 async 热路径上，一旦上游 brownout（正是写入狂热时刻）
-/// 所有请求任务串行阻塞在一个 fd 互斥体上。
+/// 只在初始化和克隆发送端时加锁，磁盘 I/O 由单一后台线程执行。
 static WRITER: Mutex<Option<WriterHandle>> = Mutex::new(None);
 
 struct WriterHandle {
-    tx: std::sync::mpsc::Sender<LogEntry>,
+    tx: std::sync::mpsc::SyncSender<LogEntry>,
+    done: std::sync::mpsc::Receiver<()>,
 }
 
 struct LogEntry {
@@ -51,8 +48,9 @@ struct LogEntry {
 }
 
 /// 单个后台 writer 任务，串行刷盘。
-fn spawn_writer_thread() {
-    let (tx, rx) = std::sync::mpsc::channel::<LogEntry>();
+fn spawn_writer_thread() -> WriterHandle {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<LogEntry>(1024);
+    let (finished, done) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("failure-log-writer".to_string())
         .spawn(move || {
@@ -63,29 +61,40 @@ fn spawn_writer_thread() {
                 let line_len = entry.line.len() as u64;
                 state.before_write_rotate(&path, line_len);
                 if let Some(st) = &mut state.inner {
-                    let _ = write_line(&mut st.file, &entry.line);
-                    // flush 以防进程崩溡丢掉末位日志——失败日志用于事后
-                    // 诊断，丢尾必然。刷盘成本摊摊在专用线程上，不挂热路径。
-                    let _ = st.file.flush();
-                    st.written += line_len + 1;
+                    if write_line(&mut st.file, &entry.line)
+                        .and_then(|_| st.file.flush())
+                        .is_ok()
+                    {
+                        st.written += line_len + 1;
+                        continue;
+                    }
                 }
+                crate::metrics::failure_log_dropped().inc();
             }
+            let _ = finished.send(());
         })
         .expect("failure-log-writer thread spawn");
-    let mut g = WRITER.lock().unwrap_or_else(|p| p.into_inner());
-    *g = Some(WriterHandle { tx });
+    WriterHandle { tx, done }
 }
 
-/// 确保 writer 线程已就绪。
-fn ensure_writer() {
-    // 快速路径：已挂则直接返回。
-    {
-        let g = WRITER.lock().unwrap_or_else(|p| p.into_inner());
-        if g.is_some() {
-            return;
+fn enqueue(tx: &std::sync::mpsc::SyncSender<LogEntry>, line: String) {
+    if tx.try_send(LogEntry { line }).is_err() {
+        crate::metrics::failure_log_dropped().inc();
+    }
+}
+
+/// 主服务停止接单后关闭发送端，限制慢磁盘导致的退出等待时间。
+pub fn shutdown() {
+    let writer = WRITER.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(WriterHandle { tx, done }) = writer {
+        drop(tx);
+        if done
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_err()
+        {
+            eprintln!("failure_log: 关停时未能排空日志");
         }
     }
-    spawn_writer_thread();
 }
 
 /// 持有打开文件 handle + 轮转状态。
@@ -218,12 +227,10 @@ pub fn write_failure(
     if std::env::var("FAILURE_LOG_DISABLE").is_ok() {
         return;
     }
-    ensure_writer();
     let tx = {
-        let g = WRITER.lock().unwrap_or_else(|p| p.into_inner());
-        g.as_ref().map(|h| h.tx.clone())
+        let mut writer = WRITER.lock().unwrap_or_else(|p| p.into_inner());
+        writer.get_or_insert_with(spawn_writer_thread).tx.clone()
     };
-    let Some(tx) = tx else { return };
 
     let now = Local::now();
     let ts = now.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
@@ -240,14 +247,19 @@ pub fn write_failure(
         "key": mask_key(raw_key),
         "status": status,
         "category": category,
-        "detail": detail,
         "retry_attempt": retry_attempt,
     });
-    if !body_excerpt.is_empty() {
-        entry["body_excerpt"] = Value::String(body_excerpt.to_string());
-    }
-    if !body_summary.is_empty() {
-        entry["body_summary"] = Value::String(body_summary.to_string());
+    // 上游的错误描述可能回显用户输入或账户标识。调试信息须显式启用。
+    if std::env::var("FAILURE_LOG_INCLUDE_DETAILS").as_deref() == Ok("1") {
+        for (name, value) in [
+            ("detail", detail),
+            ("body_excerpt", body_excerpt),
+            ("body_summary", body_summary),
+        ] {
+            if !value.is_empty() {
+                entry[name] = Value::String(value.to_owned());
+            }
+        }
     }
     if let Some(k) = retry_reason {
         entry["retry_reason"] = Value::String(k.to_string());
@@ -258,10 +270,7 @@ pub fn write_failure(
 
     // 序列化后追加换行。失败时回退 stderr，绝不 panic 阻塞热路径。
     match serde_json::to_string(&entry) {
-        Ok(line) => {
-            // 单行日志跨 await 压回 channel（背压可无限——INFO 量未见上限）。
-            let _ = tx.send(LogEntry { line });
-        }
+        Ok(line) => enqueue(&tx, line),
         Err(e) => {
             eprintln!("failure_log: 序列化失败：{}", e);
         }
@@ -287,4 +296,19 @@ pub fn extract_nvidia_function_detail(body: &str) -> (String, String) {
         }
     }
     (function_id, account_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saturated_log_queue_drops_and_counts_without_overwriting() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let before = crate::metrics::failure_log_dropped().get();
+        enqueue(&tx, "first".into());
+        enqueue(&tx, "second".into());
+        assert_eq!(rx.try_recv().unwrap().line, "first");
+        assert_eq!(crate::metrics::failure_log_dropped().get(), before + 1.0);
+    }
 }

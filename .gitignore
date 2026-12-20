@@ -1,5 +1,11 @@
 # Real configuration with live API keys — never commit.
 config.toml
+.env
+.env.*
+!.env.example
+config.local.toml
+config.toml.bak
+__pycache__/
 
 # Rust build artifacts
 /target

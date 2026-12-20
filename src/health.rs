@@ -13,9 +13,7 @@ pub struct HealthChecker {
     interval: Duration,
     timeout: Duration,
     max_failures: usize,
-    /// 该 key 的*连续探测错误*计数（网络/探测失败，而非非 2xx）。当某 key 的
-    /// 计数达到 `max_failures` 时，健康检查器强制禁用它（见 `recover_one`），
-    /// 而不是永远等待冷却计时器。成功探测后重置为 0。
+    /// 恢复探测错误仅用于诊断，不影响原有冷却期限。
     probe_failures: std::sync::Mutex<std::collections::HashMap<String, usize>>,
     /// 该 key 的*连续探测 401* 计数。401 是"该 key 被上游拒绝"的确定性信号
     ///（与 403 不同——后者可能是账户/区域门控，对一个完全有效的 key 也会
@@ -25,7 +23,7 @@ pub struct HealthChecker {
     probe_401s: std::sync::Mutex<std::collections::HashMap<String, usize>>,
     client: reqwest::Client,
     /// 启动健康检查已完成的读门。`run_startup` 在退出前（无论成功与否）把它
-    /// 置 true；`/health` 路由在它为 false 时返回 503、为 true 后返回 204。这让
+    /// 置 true；`/health` 路由在它为 false 时返回 503、为 true 后再看活跃密钥数。这让
     /// 负载均衡器/探针能在代理尚未对池做完一次初始清点时把它摘掉，而不是在
     /// 启动期把流量打到尚未验证的 key 上。
     ready: Arc<AtomicBool>,
@@ -74,7 +72,7 @@ impl HealthChecker {
         self.ready.store(true, Ordering::Relaxed);
     }
 
-    /// 周期性地只检查坏（冷却中）的 key，看它们是否已恢复。
+    /// 周期性检查因认证失败禁用的密钥。
     /// `stop` 用于优雅关停这个后台循环。
     pub async fn run_bad_key_checker(&self, stop: Arc<tokio::sync::Notify>) {
         let mut interval = tokio::time::interval(self.interval);
@@ -103,7 +101,7 @@ impl HealthChecker {
         for key_str in keys {
             match self.probe_key(&key_str).await {
                 Ok(status) if status.is_success() => {
-                    self.key_pool.mark_good(&key_str).await;
+                    // 目录连通不证明推理凭证和额度可用。
                 }
                 Ok(status) => {
                     // 不要惩罚 key：NVIDIA 的 /v1/models 对一个完全有效的 key
@@ -119,58 +117,22 @@ impl HealthChecker {
         Ok(())
     }
 
-    /// 只检查当前处于 Cooling 状态的 key。未到冷却时间的 key 跳过——
-    /// 我们只探测 ready_at 已过的 key，以尊重冷却计时、避免过早探测。
+    /// 只对禁用密钥发起恢复探测。
     async fn check_bad_keys(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let bad_keys = self.key_pool.get_bad_keys().await;
-        // 也探测 Disabled 的 key：那些是反复认证失败后被标记为坏的
-        //（见 Proxy::handle_request + KeyPool::mark_failure）。此处成功则
-        // 重新激活；非成功则保持 Disabled。
+        // Cooling 由截止时间驱动，目录探测不得改变 Retry-After。
         let disabled_keys = self.key_pool.get_disabled_keys().await;
-        if bad_keys.is_empty() && disabled_keys.is_empty() {
-            return Ok(());
-        }
-        info!(
-            bad = bad_keys.len(),
-            disabled = disabled_keys.len(),
-            "恢复探测轮"
-        );
-        for key_str in &bad_keys {
-            self.recover_one(key_str, false).await;
-        }
         for key_str in &disabled_keys {
-            self.recover_one(key_str, true).await;
+            self.recover_one(key_str).await;
         }
         Ok(())
     }
 
-    /// 探测单个坏/禁用 key 并据此反应。
-    ///
-    /// * 成功 → 恢复 key（`mark_good` / `recover_disabled`）并重置其连续探测错误计数。
-    /// * 非 2xx → 不算定性（NVIDIA 的 `/v1/models` 对一个完全有效的 key 也可能
-    ///   403/401），交给冷却计时器；错误计数不动。**例外**：401 是 key 被拒的
-    ///   确定性信号，会累加独立的连续 401 计数，连续 `max_failures` 次后该 key
-    ///   被 `mark_expired` 永久除名（见 `recover_one` 的 401 分支）。
-    ///   **注**：一个因 429（不带 Retry-After）被短冷却的 key 也走这条路径
-    ///   （见 `Proxy::process_upstream_attempt` 的不重试分支）：探测期若上游仍在
-    ///   限流，`/v1/models` 也回 429 → 非 2xx → 不重置也不递增。但它不依赖探测
-    ///   回来——`cool_down_task` 会在其 `ready_at`（`cooldown.base_seconds`）到期
-    ///   后无探测 `reactivate_after_cooldown` 把它转回 active。探测一旦成功则提前
-    ///   `mark_good`。两条自愈路径都不会卡死。
-    /// * 探测*出错*（网络/超时）→ 递增连续错误计数。一旦达到 `max_failures`
-    ///   就强制禁用 key，避免一个长期不可达的 key 永远在冷却里循环。
-    ///   `max_failures` 为 0 关闭此行为。
-    async fn recover_one(&self, key_str: &str, was_disabled: bool) {
+    /// 只探测因认证失败禁用的密钥。网络错误不得延长其恢复时间。
+    async fn recover_one(&self, key_str: &str) {
         match self.probe_key(key_str).await {
             Ok(status) if status.is_success() => {
                 self.reset_probe_failures(key_str);
-                if was_disabled {
-                    info!(key = %mask_key(key_str), "禁用 key 经探测恢复；重新激活");
-                    self.key_pool.recover_disabled(key_str).await;
-                } else {
-                    info!(key = %mask_key(key_str), "坏 key 经探测恢复；标记为好");
-                    self.key_pool.mark_good(key_str).await;
-                }
+                self.key_pool.recover_disabled(key_str).await;
             }
             Ok(status) if status == StatusCode::UNAUTHORIZED => {
                 // 401 是探测端点对"该 key 被上游拒绝"的确定性信号（区别于
@@ -197,7 +159,7 @@ impl HealthChecker {
                 }
             }
             Ok(status) => {
-                warn!(key = %mask_key(key_str), status = %status, "恢复探测非 2xx；交给冷却计时器");
+                warn!(key = %mask_key(key_str), status = %status, "恢复探测非 2xx，保持原状态");
             }
             Err(e) => {
                 let count = {
@@ -208,22 +170,7 @@ impl HealthChecker {
                 };
                 warn!(key = %mask_key(key_str), error = %e, probe_errors = count, max_failures = self.max_failures, "恢复探测出错");
                 if self.max_failures > 0 && count >= self.max_failures {
-                    // S7：对**已 Disabled** 的 key，不要再调 `disable_key`——它
-                    // 进来时就是 Disabled，反复探测失败时若每次都 `disable_key`
-                    // 并 reset 计数，旧版本会把 ready_at 无脑后推一个 max_seconds、
-                    // cool_down_task 的到期安全网永不触发，key 永久卡 Disabled、
-                    // 池子自我收缩。`disable_key` 现已保留更长 ready_at，故这里对
-                    // 已禁用的 key 只 reset 计数（避免下一轮立即又触阈值）、保持其
-                    // Disabled 状态与既有 ready_at 即可。
-                    if was_disabled {
-                        warn!(
-                            key = %mask_key(key_str),
-                            "连续探测失败已阈值，但 key 已禁用；保持其既有 ready_at（不重推）"
-                        );
-                    } else {
-                        warn!(key = %mask_key(key_str), "连续探测失败达阈值；强制禁用 key");
-                        self.key_pool.disable_key(key_str).await;
-                    }
+                    warn!(key=%mask_key(key_str),"禁用密钥连续探测失败，保留原有恢复时间");
                     self.reset_probe_failures(key_str);
                 }
             }

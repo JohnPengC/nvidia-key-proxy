@@ -1,24 +1,9 @@
 #!/usr/bin/env python3
-"""Probe the real context-window boundary of a model on integrate.api.nvidia.com.
+"""Estimate accepted prompt sizes. No network calls unless --live is supplied."""
 
-Bypasses the local proxy entirely (talks to upstream directly with a raw key) so
-the measurement is the *model's* limit, not the proxy's est-space ceiling.
-
-Strategy: send single-message prompts of increasing synthetic length
-(repeated ASCII filler, ~4 chars/token under the proxy's estimator, but what
-matters here is the upstream's own tokenizer), with max_tokens=1 so each probe
-costs ~1 output token. Watch for the first non-200 (4xx "context length", empty
-shell, etc.) vs 200.
-
-Cost control: lengths ascend; stop at the first definitive failure. Each probe
-is one upstream call; input tokens are billed but unavoidable for the
-measurement — keep the ladder short and stop early.
-
-Usage:
-  python3 scripts/probe_context_window.py z-ai/glm-5.3-flash
-  python3 scripts/probe_context_window.py z-ai/glm-5.3-flash 150000 250000 350000
-"""
-
+import argparse
+import os
+from pathlib import Path
 import json
 import sys
 import time
@@ -29,15 +14,18 @@ BASE = "https://integrate.api.nvidia.com/v1/chat/completions"
 
 
 def load_key() -> str:
-    # Read the first key from config.toml without a TOML parser dependency:
-    # keys are listed as quoted strings under `keys = [ ... ]`.
-    with open("config.toml") as f:
-        text = f.read()
-    start = text.index("keys = [")
-    end = text.index("]", start)
-    seg = text[start:end]
-    first = seg.split('"')[1]  # first quoted string after `keys = [`
-    return first
+    # Match the proxy's environment precedence. .env loading is intentionally omitted.
+    if "NVIDIA_KEYS" in os.environ:
+        keys = os.environ["NVIDIA_KEYS"].split(",")
+    else:
+        import tomllib
+        config = Path(os.environ.get("NVIDIA_CONFIG_PATH", "config.toml"))
+        with config.open("rb") as f:
+            keys = tomllib.load(f).get("keys", [])
+    key = next((k.strip() for k in keys if k.strip()), None)
+    if not key:
+        raise SystemExit("Set NVIDIA_KEYS or supply keys in a local config.toml.")
+    return key
 
 
 def probe(key: str, model: str, approx_tokens: int) -> tuple[int, str]:
@@ -73,40 +61,33 @@ def probe(key: str, model: str, approx_tokens: int) -> tuple[int, str]:
             tag = "OK" if n_choices else "EMPTY_SHELL"
             return resp.status, f"{tag} prompt_tokens={pt} choices={n_choices}"
     except urllib.error.HTTPError as e:
-        detail = e.read().decode(errors="replace")[:200]
-        return e.code, f"HTTPError: {detail}"
-    except Exception as e:
-        return -1, f"error: {e}"
+        return e.code, "HTTP error"
+    except (ValueError, OSError, urllib.error.URLError) as e:
+        return -1, type(e).__name__
     finally:
         print(f"  ({time.time() - t0:.1f}s)", file=sys.stderr)
 
 
 def main() -> int:
-    model = sys.argv[1] if len(sys.argv) > 1 else "z-ai/glm-5.3-flash"
-    ladder = (
-        [int(x) for x in sys.argv[2:]]
-        if len(sys.argv) > 2
-        else [150_000, 250_000, 350_000, 500_000, 750_000, 1_000_000]
-    )
-    key = load_key()
-    print(f"probing model={model} ladder={ladder} max_tokens=1 (direct to upstream)")
-    for n in ladder:
-        status, info = probe(key, model, n)
-        print(f"approx_tokens={n:>9,}  ->  status={status}  {info}")
-        # Stop conditions: definitive rejection (4xx/5xx) or empty shell.
-        # 429 = rate limited → do not treat as a boundary; wait and continue.
-        if status == 200 and info.startswith("OK"):
-            continue
-        if status == 429:
-            print("  rate-limited; sleeping 30s and retrying this rung once")
-            time.sleep(30)
-            status, info = probe(key, model, n)
-            print(f"approx_tokens={n:>9,}  ->  status={status}  {info}")
-        if status == 200 and info.startswith("OK"):
-            continue
-        print("  boundary reached; stopping ladder")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", help="real NVIDIA model ID, not a proxy alias")
+    parser.add_argument("sizes", type=int, nargs="+", help="estimated prompt sizes, in tokens")
+    parser.add_argument("--live", action="store_true",
+                        help="send synthetic inputs directly to NVIDIA (consumes quota)")
+    args = parser.parse_args()
+    if any(size <= 0 for size in args.sizes):
+        parser.error("sizes must be positive")
+    print(f"model={args.model} calls<={len(args.sizes)} input_chars={4*sum(args.sizes)}")
+    if not args.live:
+        print("Dry run only. Add --live to send requests to NVIDIA.")
         return 0
-    print("ladder exhausted without a boundary hit; model accepts >= top rung")
+    key = load_key()
+    for size in args.sizes:
+        status, info = probe(key, args.model, size)
+        print(f"estimate={size} status={status} {info}")
+        if status != 200 or not info.startswith("OK"):
+            print("Stopped. This result alone cannot establish a context limit.")
+            return 1
     return 0
 
 

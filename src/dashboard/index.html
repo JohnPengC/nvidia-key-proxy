@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>运行概览 · NVIDIA Key Proxy</title>
+<link rel="icon" type="image/svg+xml" href="/dashboard/logo.svg">
+<link rel="stylesheet" href="/dashboard/app.css">
+<script defer src="/dashboard/app.js"></script>
+</head>
+<body>
+<header><div class="wrap bar">
+  <div class="logo"><img src="/dashboard/logo.svg" alt="" width="34">NVIDIA <span>Key Proxy</span></div>
+  <div class="bar actions"><span class="muted" id="clock"></span><button id="pause">暂停更新</button><button id="refresh" title="立即刷新" aria-label="立即刷新"><svg viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1 6M20 4v6h-6"/></svg></button></div>
+</div></header>
+<main class="wrap">
+  <div class="bar heading"><div><div class="kicker">PROXY MONITOR</div><h1>运行概览 <span id="status" class="pill">连接中</span></h1></div>
+  <div class="muted" id="version"></div></div>
+  <form id="auth" hidden><label for="token">请输入代理管理令牌或前置鉴权令牌</label><input type="password" id="token" autocomplete="off" required><button>连接</button></form>
+  <div role="alert" id="notice" hidden></div>
+  <section class="cards" aria-label="运行指标">
+    <article><div>累计请求 <span>HTTP</span></div><strong id="requests">—</strong><small id="retry">含转发前校验</small></article>
+    <article><div>请求成功率 <span>2xx</span></div><strong id="rate">—</strong><small id="errors">按已返回的请求计算</small></article>
+    <article><div>平均响应耗时 <span>SEC</span></div><strong id="latency">—</strong><small>截至响应头交付</small></article>
+    <article><div>模型切换 <span>FAILOVER</span></div><strong id="failovers">—</strong><small id="tokens">累计 token 用量</small></article>
+  </section>
+  <div class="panels">
+    <section class="chart">
+      <div class="bar"><h2>请求趋势</h2><div id="ranges" role="group" aria-label="时间范围"><button data-min="1">1 分钟</button><button data-min="5" aria-pressed="true">5 分钟</button><button data-min="10">10 分钟</button></div></div>
+      <div class="legend"><i></i>请求 <i></i>错误 <i></i>切换 <span>每 5 秒</span></div>
+      <div id="plot"><svg id="graph" role="img" aria-label="每五秒的请求、错误和切换次数"></svg><span id="empty">等待采样</span></div>
+    </section>
+    <section class="pool"><div class="bar"><h2>密钥池</h2><span class="muted" id="busy">—</span></div>
+      <div class="poolBody">
+        <div class="ring"><svg viewBox="0 0 120 120" aria-hidden="true" id="ring"></svg><div><strong id="total">—</strong><small>全部密钥</small></div></div>
+        <div class="states"><div><i></i>可用<b id="active">—</b></div><div><i></i>冷却<b id="cooling">—</b></div><div><i></i>禁用<b id="disabled">—</b></div><div><i></i>过期<b id="expired">—</b></div></div>
+      </div>
+    </section>
+  </div>
+  <section class="routing">
+    <div class="bar"><h2>模型路由</h2><span class="muted" id="routeCount"></span></div>
+    <table><thead><tr><th>客户端别名</th><th>主模型</th><th>备用顺序</th><th>并发上限</th><th>退役缓存</th></tr></thead><tbody id="rows"></tbody></table>
+    <p id="noRoutes" hidden>暂无自定义路由</p>
+  </section>
+  <footer class="bar"><span>累计指标自进程启动时开始统计</span><span id="sampling">每 5 秒更新</span></footer>
+</main>
+</body></html>

@@ -1,12 +1,15 @@
 //! 库门面：重新导出所有模块，并承载应用状态与路由构造器，以便集成测试
 //! 可以在不深入二进制 crate（`src/main.rs`）的情况下跑全栈。
 
+pub mod catalog;
 pub mod config;
+mod dashboard;
 pub mod failure_log;
 pub mod health;
 pub mod key_pool;
 pub mod metrics;
 pub mod proxy;
+mod runtime;
 
 use std::sync::Arc;
 
@@ -36,7 +39,7 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTimer {
 pub struct AppState {
     pub metrics: Arc<Metrics>,
     pub key_pool: Arc<KeyPool>,
-    pub proxy: Proxy,
+    runtime: Arc<runtime::Runtime>,
     pub health_checker: Arc<HealthChecker>,
     pub stop_signal: Arc<tokio::sync::Notify>,
     pub config: Config,
@@ -71,51 +74,7 @@ impl AppState {
         // S6：挂 `/health` 活跃计数缓存（在包 Arc 之前 mutate，绕开 Arc 不可变借用）。
         key_pool_unwrapped.set_active_keys_cache(active_keys_cached.clone());
         let key_pool = Arc::new(key_pool_unwrapped);
-        let request_timeout = config.request_timeout_seconds;
-        let request_timeout_streaming = config.request_timeout_streaming_seconds;
-        let retry_config = config.retry.clone();
-        let model_aliases = config.model_aliases.clone();
-        let proxy = Proxy::new(
-            config.base_url.clone(),
-            key_pool.clone(),
-            metrics.clone(),
-            request_timeout,
-            request_timeout_streaming,
-            retry_config,
-            config.rate_limiter.token_wait_ms,
-            model_aliases,
-            config.inject_stream_usage,
-            config.synthesize_empty_choices,
-            config.retry_on_empty_shell,
-            config.empty_shell_retry_max_tokens,
-            config.empty_shell_retry_attempts,
-            config.empty_shell_probe_before_retry,
-            config.empty_shell_retry_backoff_base_ms,
-            config.empty_shell_retry_backoff_max_ms,
-            config.empty_shell_pre_clamp_max_tokens.clone(),
-            config.empty_shell_no_retry_prompt_tokens,
-            config.request_max_prompt_tokens,
-            config.request_max_prompt_tokens_per_model.clone(),
-            crate::proxy::EstPromptCosts {
-                image_cost: config.est_image_token_cost,
-                audio_token_per_kb: config.est_audio_token_per_kb,
-                audio_token_cap: config.est_audio_token_cap,
-                unknown_part_cap: config.est_unknown_part_token_cap,
-            },
-            config.circuit_breaker_threshold,
-            config.circuit_breaker_per_model,
-            config.retry_on_503,
-            config.probe_before_503_retry,
-            config.retry_on_500,
-            config.max_tokens_max,
-            config.concurrency_limit_per_model.clone(),
-            config.concurrency_queue_timeout_ms,
-            config.upstream_connect_timeout_secs,
-            config.upstream_pool_idle_timeout_secs,
-            config.retry_jitter_ms,
-            config.network_breaker_threshold,
-            config.network_breaker_window_secs,
-        );
+        let proxy = Proxy::new(&config, key_pool.clone(), metrics.clone());
         let health_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let health_checker = Arc::new(HealthChecker::new(
             key_pool.clone(),
@@ -130,7 +89,7 @@ impl AppState {
         Self {
             metrics,
             key_pool,
-            proxy,
+            runtime: Arc::new(runtime::Runtime::new(&config, proxy)),
             health_checker,
             stop_signal,
             config,
@@ -233,6 +192,9 @@ pub fn build_routes(
         )
         .untuple_one();
 
+    let live = warp::path!("live")
+        .and(warp::get())
+        .map(|| warp::reply::with_status("", StatusCode::NO_CONTENT));
     let health_ready = state.health_ready.clone();
     let active_keys_cached = state.active_keys_cached.clone();
     let health_route = warp::path!("health").and(warp::get()).map(move || {
@@ -268,38 +230,35 @@ pub fn build_routes(
         })
         .and(warp::method())
         .and(warp::header::headers_cloned())
-        // 代理路由也必须给 body 设上限：默认 32 MiB 对含 base64 图片的
-        // chat 请求足够。不用 `warp::body::content_length_limit`——它要求
-        // 请求携带 Content-Length 头，而 Kilo Code 等 fetch 系客户端以
-        // chunked 发 JSON POST（无 Content-Length）会被 411
-        // "Content-Length header required" 直接拒掉。`bounded_body` 改为
-        // 边读边累计、超限即 413，同样挡住 GB 级 OOM，且对 chunked 与
-        // 定长 body 一视同仁。
+        .and_then({
+            let expected = state
+                .config
+                .auth
+                .enabled
+                .then(|| format!("Bearer {}", state.config.auth.bearer_token));
+            move |path: String, method, headers: warp::http::HeaderMap| {
+                let authorized = expected.as_ref().is_none_or(|token| {
+                    headers
+                        .get("authorization")
+                        .is_some_and(|v| constant_time_eq(v.as_bytes(), token.as_bytes()))
+                });
+                async move {
+                    if !authorized {
+                        return Err(warp::reject::custom(Unauthorized));
+                    }
+                    Ok((path, method, headers))
+                }
+            }
+        })
+        .untuple_one()
         .and(bounded_body(state.config.request_body_max_bytes))
         .and(warp::addr::remote())
         .and_then({
-            let proxy = state.proxy.clone();
-            let auth = state.config.auth.clone();
-            // 预计算期望的 `Bearer <token>` 串：`format!` 不必每请求都跑一次。
-            // `enabled = false` 时此串无人读，留空即可。
-            let expected_bearer: std::sync::Arc<str> =
-                std::sync::Arc::from(format!("Bearer {}", auth.bearer_token).as_str());
-            let auth_enabled = auth.enabled;
-            move |path: String, method, headers: warp::http::HeaderMap, body, remote| {
-                let proxy = proxy.clone();
-                let expected_bearer = expected_bearer.clone();
+            let runtime = state.runtime.clone();
+            move |path, method, headers, body, remote| {
+                let runtime = runtime.clone();
                 async move {
-                    // 前置鉴权：开启后，转发前要求带匹配的
-                    // `Authorization: Bearer <bearer_token>`。
-                    if auth_enabled {
-                        match headers.get("authorization").and_then(|v| v.to_str().ok()) {
-                            Some(v)
-                                if constant_time_eq(v.as_bytes(), expected_bearer.as_bytes()) => {}
-                            _ => {
-                                return Err::<_, Rejection>(warp::reject::custom(Unauthorized));
-                            }
-                        }
-                    }
+                    let proxy = runtime.proxy().await;
                     proxy
                         .handle_request(path, method, headers, body, remote)
                         .await
@@ -367,7 +326,14 @@ pub fn build_routes(
     let admin = admin_api(state.clone());
 
     entry_log
-        .and(metrics_route.or(health_route).or(admin).or(proxy_route))
+        .and(
+            metrics_route
+                .or(dashboard::routes(state))
+                .or(live)
+                .or(health_route)
+                .or(admin)
+                .or(proxy_route),
+        )
         .recover(handle_rejection)
 }
 
@@ -457,21 +423,28 @@ impl warp::reject::Reject for BodyTooLarge {}
 fn bounded_body(
     max_bytes: u64,
 ) -> impl Filter<Extract = (bytes::Bytes,), Error = Rejection> + Clone {
-    // 不用 `content_length_limit` 的原因见上（411）。也不能用
-    // `warp::body::stream()` 做边读边限长——它的 extract 是不透明的
-    // `impl Stream<Item = Result<impl Buf, warp::Error>>`，`and_then` 闭包
-    // 参数无法命名（E0282），也无法 `.map()` 落型（`BodyStream` 结构体
-    // 私有）。故用 `warp::body::bytes()`（`take_body` +
-    // `hyper::body::to_bytes`，不要求 Content-Length，chunked 兼容），
-    // 聚合后校验长度、超限 413。
-    warp::body::bytes()
-        .and_then(move |body: bytes::Bytes| async move {
-            if body.len() as u64 > max_bytes {
-                return Err(warp::reject::custom(BodyTooLarge));
-            }
-            Ok::<_, Rejection>(body)
-        })
+    warp::body::stream()
+        .and_then(move |stream| collect_body(stream, max_bytes))
         .boxed()
+}
+
+async fn collect_body<B: bytes::Buf>(
+    stream: impl futures_util::Stream<Item = Result<B, warp::Error>>,
+    max_bytes: u64,
+) -> Result<bytes::Bytes, Rejection> {
+    use bytes::BufMut;
+    use futures_util::StreamExt;
+    futures_util::pin_mut!(stream);
+    let mut out = bytes::BytesMut::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk =
+            chunk.map_err(|_| warp::reject::custom(BadRequestBody("failed to read body")))?;
+        if chunk.remaining() as u64 > max_bytes.saturating_sub(out.len() as u64) {
+            return Err(warp::reject::custom(BodyTooLarge));
+        }
+        out.put(chunk);
+    }
+    Ok(out.freeze())
 }
 
 // ── 前置鉴权与管理 API ────────────────────────────────────────────────────
@@ -566,6 +539,15 @@ fn extract_keys(body: &serde_json::Value) -> Vec<String> {
 /// 调用方（经 `check_admin_token`）；该 token 未设时路由返回 404，使管理面
 /// 无法被探测。
 fn admin_api(state: AppState) -> impl Filter<Extract = impl Reply, Error = Rejection> + Clone {
+    let admin_auth = warp::header::headers_cloned()
+        .and_then({
+            let token = state.config.auth.admin_token.clone();
+            move |headers: warp::http::HeaderMap| {
+                let result = check_admin_token(&token, &headers);
+                async move { result }
+            }
+        })
+        .untuple_one();
     let list = warp::path!("admin" / "keys")
         .and(warp::get())
         .and(warp::header::headers_cloned())
@@ -589,24 +571,29 @@ fn admin_api(state: AppState) -> impl Filter<Extract = impl Reply, Error = Rejec
     // 承担：边读边累计、超限即 413，且不要求 Content-Length（chunked 兼容）。
     let add = warp::path!("admin" / "keys")
         .and(warp::post())
+        .and(admin_auth.clone())
         .and(bounded_body(1024 * 1024))
-        .and(warp::header::headers_cloned())
         .and_then({
             let s = state.clone();
-            move |body: bytes::Bytes, headers: warp::http::HeaderMap| {
+            move |body: bytes::Bytes| {
                 let s = s.clone();
                 async move {
-                    check_admin_token(&s.config.auth.admin_token, &headers)?;
                     let value: serde_json::Value = serde_json::from_slice(&body)
                         .map_err(|_| warp::reject::custom(BadRequestBody("invalid JSON body")))?;
                     let keys = extract_keys(&value);
                     let (added, already_present, invalid) = s.key_pool.add_keys_batch(keys).await;
+                    let masked = |items: Vec<String>| {
+                        items
+                            .iter()
+                            .map(|k| crate::key_pool::mask_key(k))
+                            .collect::<Vec<_>>()
+                    };
                     Ok::<_, Rejection>(json_reply(
                         200,
                         &serde_json::json!({
-                            "added": added,
-                            "already_present": already_present,
-                            "invalid": invalid,
+                            "added": masked(added),
+                            "already_present": masked(already_present),
+                            "invalid": masked(invalid),
                         }),
                     ))
                 }
@@ -617,14 +604,13 @@ fn admin_api(state: AppState) -> impl Filter<Extract = impl Reply, Error = Rejec
     // 落进 access log / entry_log / 响应体。响应里也只回掩码后的 key。
     let del = warp::path!("admin" / "keys")
         .and(warp::delete())
+        .and(admin_auth.clone())
         .and(bounded_body(64 * 1024))
-        .and(warp::header::headers_cloned())
         .and_then({
             let s = state.clone();
-            move |body: bytes::Bytes, headers: warp::http::HeaderMap| {
+            move |body: bytes::Bytes| {
                 let s = s.clone();
                 async move {
-                    check_admin_token(&s.config.auth.admin_token, &headers)?;
                     let value: serde_json::Value = serde_json::from_slice(&body)
                         .map_err(|_| warp::reject::custom(BadRequestBody("invalid JSON body")))?;
                     let key = value

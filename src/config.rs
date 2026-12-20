@@ -7,47 +7,12 @@ use tracing::{info, warn};
 
 use crate::key_pool::mask_key;
 
-/// 从 `scheme://[userinfo@]host[:port]/...` URL 中提取 host 部分，
-/// 无需引入 URL crate。若字符串没有可识别的 scheme://authority 则返回 `None`。
-/// 能处理带方括号的 IPv6 字面量（如 `[::1]`）。供 `Config::validate` 使用，
-/// 使开发主机检查比较的是真实 host，而不是整个 URL 的某个子串。
-fn host_of_url(url: &str) -> Option<String> {
-    let idx = url.find("://")?;
-    let after = &url[idx + 3..];
-    // authority 部分到第一个 '/'、'?' 或 '#' 为止。
-    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
-    let authority = &after[..end];
-    // 若存在 `userinfo@` 则剥掉它。
-    let authority = match authority.rfind('@') {
-        Some(at) => &authority[at + 1..],
-        None => authority,
-    };
-    // 带方括号的 IPv6 字面量：`[::1]` 或 `[::1]:port`。
-    // 返回**不带**外层方括号的字符串（如 `::1`），让下游的占位 host 比对
-    //（`host_lower == "::1"`）一致命中。此前返回 `"[::1]"` 带方括号，比对
-    // 用 `== "::1"` 永远不命中，IPv6 loopback 的 base_url 不会被拒在门禁外。
-    if let Some(rest) = authority.strip_prefix('[') {
-        let close = rest.find(']')?;
-        return Some(rest[..close].to_string());
-    }
-    // 普通 host —— 剥掉末尾的 `:port`。
-    let host = match authority.rfind(':') {
-        Some(colon) => {
-            // 确保 `colon` 不在 IPv6 之类的东西里；对普通 host 而言
-            // 最后一个 ':' 之后的部分必须全是数字。
-            let port_part = &authority[colon + 1..];
-            if port_part.chars().all(|c| c.is_ascii_digit()) && !port_part.is_empty() {
-                &authority[..colon]
-            } else {
-                authority
-            }
-        }
-        None => authority,
-    };
-    Some(host.to_string())
+fn host_of_url(url: &reqwest::Url) -> &str {
+    url.host_str().unwrap_or_default().trim_matches(['[', ']'])
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default = "default_listen_addr")]
     pub listen_addr: String,
@@ -68,8 +33,7 @@ pub struct Config {
     /// 图片的 chat 请求。可通过 `NVIDIA_REQUEST_BODY_MAX_BYTES` 覆盖。
     #[serde(default = "default_request_body_max_bytes")]
     pub request_body_max_bytes: u64,
-    /// 可选的请求超时（秒）。0 表示完全禁用超时
-    ///（代理长时间运行的流式请求时推荐此设置）。
+    /// 调度、重试与响应交付前的总时限。单位为秒，0 关闭。
     #[serde(default = "default_request_timeout_seconds")]
     pub request_timeout_seconds: u64,
     /// 重试/上游错误策略（指数退避、禁用 key 的阈值）。
@@ -80,6 +44,12 @@ pub struct Config {
     /// 代理会在转发前把该字段改写为映射值；未命中的名字原样转发。
     #[serde(default)]
     pub model_aliases: std::collections::HashMap<String, String>,
+    /// 只接受最终上游 ID，顺序尝试，不递归展开。
+    #[serde(default)]
+    pub model_fallbacks: std::collections::HashMap<String, Vec<String>>,
+    /// 只在有备用目标和重试预算时限制等待上游响应头的时长。
+    #[serde(default)]
+    pub model_fallback_timeout_seconds: u64,
     /// 允许 `base_url` 指向 loopback / localhost 地址。默认关闭，
     /// 因为生产环境绝不应以 example.com/localhost 为目标；但开启它
     /// 在开发 / 集成测试时把代理指向本地 NVIDIA 兼容 mock 很方便。
@@ -304,11 +274,8 @@ pub struct Config {
     pub concurrency_queue_timeout_ms: u64,
 
     // ==================== 超时调优（Priority 3）====================
-    /// 流式连接的请求超时（Priority 3）。当 > 0 时，流式调用将使用它
-    /// 而非 request_timeout_seconds。0 = 用 request_timeout_seconds。
-    /// 默认 0（禁用）。可通过 NVIDIA_REQUEST_TIMEOUT_STREAMING_SECONDS
-    /// 覆盖。
-    #[serde(default)]
+    /// 流式请求准备及后续每次读空闲的时限。0 继承 request_timeout_seconds。
+    #[serde(default = "default_request_timeout_streaming_seconds")]
     pub request_timeout_streaming_seconds: u64,
 
     // ==================== 网络韧性（Priority 4）====================
@@ -357,7 +324,7 @@ pub fn default_empty_shell_pre_clamp_max_tokens() -> std::collections::HashMap<S
 }
 
 fn default_listen_addr() -> String {
-    "0.0.0.0:8080".to_string()
+    "127.0.0.1:8888".to_string()
 }
 
 fn default_base_url() -> String {
@@ -370,7 +337,7 @@ pub fn default_request_body_max_bytes() -> u64 {
 }
 
 fn default_request_timeout_seconds() -> u64 {
-    60
+    600
 }
 
 fn default_request_timeout_streaming_seconds() -> u64 {
@@ -495,8 +462,12 @@ fn default_max_tokens_max() -> u64 {
 }
 
 /// 前门鉴权配置。理由见 `Config::auth`。
-#[derive(Debug, Deserialize, Clone, Default)]
+#[derive(Debug, Deserialize, PartialEq, Clone, Default)]
+#[serde(deny_unknown_fields)]
 pub struct AuthConfig {
+    /// 仅用于另有访问控制的非回环部署。
+    #[serde(default)]
+    pub allow_unauthenticated_public: bool,
     /// 要求客户端在代理转发其请求前完成鉴权。为 false 时，请求会被转发
     /// 且不校验 token。
     #[serde(default)]
@@ -628,14 +599,15 @@ impl fmt::Debug for Config {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct RateLimiterConfig {
     #[serde(default = "default_qps_per_key")]
     pub qps_per_key: f64,
     #[serde(default = "default_burst")]
     pub burst: u64,
     /// 在切换到另一个 key 前，对单个 key 的 token bucket 等待的最长毫秒数
-    ///（默认 200）。0 表示禁用切换——保留现有的无界等待行为。
+    ///（默认 200）。0 表示立即尝试，令牌不足时可换密钥。
     #[serde(default = "default_token_wait_ms")]
     pub token_wait_ms: u64,
 }
@@ -662,7 +634,8 @@ impl Default for RateLimiterConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct CooldownConfig {
     #[serde(default = "default_cooldown_base_seconds")]
     pub base_seconds: u64,
@@ -714,7 +687,8 @@ impl Default for CooldownConfig {
 /// *不*重试：它们是确定性的上游决策（按 key 限流 / 地区 / 账号门控），
 /// 换个 key 重试只会把整池都烧光。`Retry-After` 值会冷却涉事 key；否则
 /// 响应原样返回给客户端不做改动。
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct RetryConfig {
     /// 每个客户端请求的最大重试次数（不含首次尝试）。默认 3。
     #[serde(default = "default_max_retries")]
@@ -764,7 +738,8 @@ impl Default for RetryConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct HealthCheckConfig {
     #[serde(default = "default_health_check_interval_seconds")]
     pub interval_seconds: u64,
@@ -794,7 +769,8 @@ impl Default for HealthCheckConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ObservabilityConfig {
     #[serde(default = "default_enable_metrics")]
     pub enable_metrics: bool,
@@ -829,79 +805,38 @@ impl Config {
         // 若存在则加载 .env 文件
         let _ = dotenv();
 
-        // 默认配置。base_url 与 README / 示例值保持一致。
-        let mut config = Config {
-            listen_addr: "0.0.0.0:8080".to_string(),
-            base_url: "https://integrate.api.nvidia.com".to_string(),
-            keys: Vec::new(),
-            rate_limiter: RateLimiterConfig {
-                qps_per_key: 0.65,
-                burst: 8,
-                token_wait_ms: default_token_wait_ms(),
-            },
-            cooldown: CooldownConfig {
-                base_seconds: 60,
-                max_seconds: 600,
-                scan_interval_seconds: default_cooldown_scan_interval_seconds(),
-            },
-            health_check: HealthCheckConfig {
-                interval_seconds: 30,
-                timeout_seconds: 5,
-                max_consecutive_failures: 3,
-            },
-            observability: ObservabilityConfig {
-                enable_metrics: true,
-                metrics_path: "/metrics".to_string(),
-                log_level: "info".to_string(),
-            },
-            request_timeout_seconds: default_request_timeout_seconds(),
-            retry: RetryConfig::default(),
-            model_aliases: std::collections::HashMap::new(),
-            allow_local_base_url: false,
-            auth: AuthConfig::default(),
-            inject_stream_usage: default_inject_stream_usage(),
-            synthesize_empty_choices: default_synthesize_empty_choices(),
-            retry_on_empty_shell: default_retry_on_empty_shell(),
-            empty_shell_retry_max_tokens: default_empty_shell_retry_max_tokens(),
-            empty_shell_retry_attempts: default_empty_shell_retry_attempts(),
-            empty_shell_probe_before_retry: default_empty_shell_probe_before_retry(),
-            empty_shell_retry_backoff_base_ms: default_empty_shell_retry_backoff_base_ms(),
-            empty_shell_retry_backoff_max_ms: default_empty_shell_retry_backoff_max_ms(),
-            empty_shell_pre_clamp_max_tokens: default_empty_shell_pre_clamp_max_tokens(),
-            empty_shell_no_retry_prompt_tokens: default_empty_shell_no_retry_prompt_tokens(),
-            request_max_prompt_tokens: default_request_max_prompt_tokens(),
-            request_max_prompt_tokens_per_model: std::collections::HashMap::new(),
-            est_image_token_cost: default_est_image_token_cost(),
-            est_audio_token_per_kb: default_est_audio_token_per_kb(),
-            est_audio_token_cap: default_est_audio_token_cap(),
-            est_unknown_part_token_cap: default_est_unknown_part_token_cap(),
-            circuit_breaker_threshold: default_circuit_breaker_threshold(),
-            circuit_breaker_per_model: default_circuit_breaker_per_model(),
-            retry_on_503: default_retry_on_503(),
-            probe_before_503_retry: default_probe_before_503_retry(),
-            retry_on_500: default_retry_on_500(),
-            max_tokens_max: default_max_tokens_max(),
-            concurrency_limit_per_model: std::collections::HashMap::new(),
-            concurrency_queue_timeout_ms: default_concurrency_queue_timeout_ms(),
-            request_timeout_streaming_seconds: default_request_timeout_streaming_seconds(),
-            upstream_connect_timeout_secs: default_upstream_connect_timeout_secs(),
-            upstream_pool_idle_timeout_secs: default_upstream_pool_idle_timeout_secs(),
-            retry_jitter_ms: default_retry_jitter_ms(),
-            network_breaker_threshold: default_network_breaker_threshold(),
-            network_breaker_window_secs: default_network_breaker_window_secs(),
-            request_body_max_bytes: default_request_body_max_bytes(),
+        // 仅未指定路径且默认文件不存在时允许纯环境变量启动。
+        let explicit = std::env::var_os("NVIDIA_CONFIG_PATH");
+        let path = explicit
+            .as_deref()
+            .unwrap_or_else(|| std::ffi::OsStr::new("config.toml"));
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(e) if explicit.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
+                String::new()
+            }
+            Err(e) => return Err(format!("无法读取配置 {path:?}: {e}").into()),
         };
+        Self::from_source(&content)
+    }
 
-        // 优先用 NVIDIA_CONFIG_PATH，回退到 ./config.toml
-        let config_path =
-            std::env::var("NVIDIA_CONFIG_PATH").unwrap_or_else(|_| "config.toml".to_string());
-
-        if let Ok(content) = fs::read_to_string(&config_path) {
-            // 每个字段都带 serde default：缺省的表/字段以默认值填充，
-            // 而不必整表齐全才能解析（此前 `[cooldown]` 少写一个键就整体
-            // 解析失败、进程直接退出）。
-            config = toml::from_str(&content)?;
-        }
+    pub(crate) fn from_source(content: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut config: Config = toml::from_str(content).map_err(|e| {
+            // TOML errors may contain secrets. Only report location and error class.
+            let line = e.span().map_or(1, |span| {
+                content.as_bytes()[..span.start.min(content.len())]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1
+            });
+            let reason = if e.message().starts_with("unknown field") {
+                "未知字段，请检查拼写和所属 TOML 表"
+            } else {
+                "请检查 TOML 语法和字段类型"
+            };
+            format!("配置解析失败，第 {line} 行。{reason}")
+        })?;
 
         // 从环境变量覆盖（NVIDIA_*）
         Self::apply_env_overrides(&mut config);
@@ -920,40 +855,57 @@ impl Config {
     /// 在所有 override 都应用之后校验配置值。拦截那些否则会在运行时
     /// 表现为 401/404 失败的 placeholder/fake 值。
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
-        // base_url 必须是真实端点，而不是默认的 example 域名或某个
-        // loopback 地址。在生产里用 example.com/localhost 意味着每个
-        // 上游请求都会 404/401，把重试预算白白烧掉。
-        if self.base_url.is_empty() {
-            return Err("base_url must not be empty".into());
+        let addr = self
+            .listen_addr
+            .parse::<SocketAddr>()
+            .map_err(|_| "listen_addr 必须是 IP:port")?;
+        if !addr.ip().is_loopback() && !self.auth.enabled && !self.auth.allow_unauthenticated_public
+        {
+            return Err("非回环监听须开启 auth.enabled，或显式配置 auth.allow_unauthenticated_public = true".into());
         }
-        let base_lower = self.base_url.to_ascii_lowercase();
-        if !base_lower.starts_with("http://") && !base_lower.starts_with("https://") {
-            return Err(format!(
-                "base_url '{}' must start with http:// or https://",
-                self.base_url
-            )
-            .into());
-        }
-        if !self.allow_local_base_url {
-            // 按 *authority host* 拒绝开发/占位主机，而不是按子串——
-            // 子串匹配会误拒那些只是恰好包含 "example.com" 或 "localhost"
-            // 的合法域名（如 `https://api.example-cloud.nvidia.com`）。
-            // 我们自己解析出 host 部分，以免引入 URL crate。
-            if let Some(host) = host_of_url(&self.base_url) {
-                let host_lower = host.to_ascii_lowercase();
-                if host_lower == "localhost"
-                    || host_lower == "example.com"
-                    || host_lower == "127.0.0.1"
-                    || host_lower == "::1"
-                {
-                    return Err(format!(
-                        "base_url '{}' points at a placeholder/development host ({}); \
-                         set a real NVIDIA API base URL",
-                        self.base_url, host_lower
-                    )
-                    .into());
-                }
+        self.model_limits()?;
+        for (primary, backups) in &self.model_fallbacks {
+            let mut seen = std::collections::HashSet::new();
+            if backups.is_empty()
+                || backups.len() > 4
+                || std::iter::once(primary).chain(backups).any(|id| {
+                    id.is_empty()
+                        || id.len() > 256
+                        || !id.bytes().all(|b| b.is_ascii_graphic())
+                        || !seen.insert(id)
+                        || self
+                            .model_aliases
+                            .get(id)
+                            .is_some_and(|target| target != id)
+                })
+            {
+                return Err(
+                    "model_fallbacks 须使用真实模型 ID，配置 1 到 4 个互异且不同于主模型的备用目标"
+                        .into(),
+                );
             }
+        }
+        let url = reqwest::Url::parse(&self.base_url).map_err(|_| "base_url 无效")?;
+        let host = host_of_url(&url);
+        if !matches!(url.scheme(), "http" | "https")
+            || host.is_empty()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err("base_url 需要 HTTP(S) 地址，不能含凭据、查询参数或片段".into());
+        }
+        if url.path().split('/').any(|segment| segment == "v1") {
+            return Err("base_url 请勿包含 /v1，代理会自动附加请求路径".into());
+        }
+        if !self.allow_local_base_url
+            && (matches!(host, "localhost" | "example.com")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback()))
+        {
+            return Err("base_url points to a placeholder or loopback host".into());
         }
 
         // 启动前拒绝明显的 fake/test key。日志里出现过 fake***-key /
@@ -965,6 +917,9 @@ impl Config {
             );
         }
         for key in &self.keys {
+            if key.chars().any(char::is_whitespace) {
+                return Err("API key 不能包含空白字符".into());
+            }
             if key.len() < 8 {
                 return Err(format!(
                     "API key '{}' is too short (must be at least 8 characters)",
@@ -1133,6 +1088,21 @@ impl Config {
         Ok(())
     }
 
+    /// 同一上游目标共用并发槽。别名和目标配置冲突时拒绝启动。
+    pub(crate) fn model_limits(&self) -> Result<std::collections::HashMap<String, u32>, String> {
+        let mut limits = std::collections::HashMap::new();
+        for (name, &limit) in &self.concurrency_limit_per_model {
+            let target = self.model_aliases.get(name).unwrap_or(name);
+            if limits
+                .insert(target.clone(), limit)
+                .is_some_and(|previous| previous != limit)
+            {
+                return Err(format!("conflicting concurrency limits for {target}"));
+            }
+        }
+        Ok(limits)
+    }
+
     /// 专门针对鉴权配置的校验，可独立于其它校验单独调用。当前唯一不变式：
     /// 开启前门鉴权（`auth.enabled = true`）时必须配 `bearer_token`，否则任何
     /// 发出 `Authorization: Bearer `（空）或根本没有该头的请求都通过——把一个
@@ -1172,7 +1142,6 @@ impl Config {
             Err(e) => {
                 warn!(
                     env = key,
-                    raw = value,
                     error = ?e,
                     "忽略格式错误的 NVIDIA_* override；使用已配置/默认值",
                 );
@@ -1197,7 +1166,6 @@ impl Config {
             Err(e) => {
                 warn!(
                     env = key,
-                    raw = value,
                     error = %e,
                     "忽略格式错误的 NVIDIA_* JSON override；使用已配置/默认值",
                 );
@@ -1243,8 +1211,7 @@ impl Config {
                         }
                         Err(e) => warn!(
                             env = key,
-                            raw = value,
-                            error = ?e,
+                                    error = ?e,
                             "忽略格式错误的 NVIDIA_* override；使用已配置/默认值",
                         ),
                     }
@@ -1355,6 +1322,13 @@ impl Config {
                     &value,
                     &mut config.allow_local_base_url
                 )),
+                "auth_allow_unauthenticated_public" => {
+                    record!(Self::env_parse_into(
+                        key,
+                        &value,
+                        &mut config.auth.allow_unauthenticated_public
+                    ))
+                }
                 "auth_enabled" => {
                     record!(Self::env_parse_into(key, &value, &mut config.auth.enabled))
                 }
@@ -1534,7 +1508,7 @@ mod config_validation_tests {
 
     fn base_valid_config() -> Config {
         Config {
-            listen_addr: "0.0.0.0:8888".to_string(),
+            listen_addr: "127.0.0.1:8888".to_string(),
             base_url: "https://integrate.api.nvidia.com".to_string(),
             keys: vec!["nvapi-realvalidkey1234567890".to_string()],
             rate_limiter: RateLimiterConfig {
@@ -1561,6 +1535,8 @@ mod config_validation_tests {
             request_timeout_streaming_seconds: 0,
             retry: RetryConfig::default(),
             model_aliases: std::collections::HashMap::new(),
+            model_fallbacks: Default::default(),
+            model_fallback_timeout_seconds: 0,
             allow_local_base_url: false,
             auth: AuthConfig::default(),
             inject_stream_usage: true,
@@ -1828,6 +1804,11 @@ mod config_validation_tests {
 
     #[test]
     fn host_of_url_strips_ipv6_brackets() {
+        let host_of_url = |s: &str| {
+            reqwest::Url::parse(s)
+                .ok()
+                .map(|u| super::host_of_url(&u).to_owned())
+        };
         assert_eq!(host_of_url("http://[::1]:8080/v1").as_deref(), Some("::1"));
         assert_eq!(host_of_url("http://[::1]/v1").as_deref(), Some("::1"));
         // 仍能剥 IPv4 + port。

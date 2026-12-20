@@ -38,8 +38,36 @@ async fn await_shutdown_signal() {
     }
 }
 
+const HELP: &str = "NVIDIA Key Proxy — local OpenAI-compatible chat proxy for NVIDIA
+
+Usage: nvidia-key-proxy [OPTION]
+  (no arguments)          Start the proxy and monitor config.toml for changes
+  --validate              Check local configuration only, without network access
+  --check-config          Compare configured models with the upstream catalog
+  --check-config --probe  Also send one real chat per target using the first key
+                          (up to 128 output tokens each, consumes quota)
+  -h, --help              Show this help without loading credentials
+  -V, --version           Print the package version
+
+NVIDIA_CONFIG_PATH selects a file. NVIDIA_KEYS overrides keys (comma-separated).
+Default dashboard: http://127.0.0.1:8888/dashboard";
+
 #[tokio::main]
 async fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let probe = args == ["--check-config", "--probe"];
+    if args == ["--help"] || args == ["-h"] {
+        println!("{HELP}");
+        return;
+    }
+    if args == ["--version"] || args == ["-V"] {
+        println!("nvidia-key-proxy {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if !args.is_empty() && !probe && args != ["--validate"] && args != ["--check-config"] {
+        eprintln!("{HELP}");
+        std::process::exit(2);
+    }
     // 关闭代理环境变量，强制直连
     std::env::remove_var("ALL_PROXY");
     std::env::remove_var("all_proxy");
@@ -48,7 +76,11 @@ async fn main() {
     std::env::remove_var("HTTPS_PROXY");
     std::env::remove_var("https_proxy");
     // 加载配置（出错时可能直接退出）。
-    let config = Config::load().unwrap_or_else(|e| {
+    let startup = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(std::io::stderr)
+        .finish();
+    let config = tracing::subscriber::with_default(startup, Config::load).unwrap_or_else(|e| {
         eprintln!("Failed to load configuration: {}", e);
         std::process::exit(1);
     });
@@ -57,6 +89,17 @@ async fn main() {
     // guard drop、后台 worker 排空尾部事件再退，不丢尾部日志。必须排在
     // `AppState::new`（发出第一条 `info!("已加载配置")`）之前。
     let _log_guard = init_tracing(&config);
+
+    if args == ["--validate"] {
+        println!("Configuration valid (local only).");
+        return;
+    }
+    if !args.is_empty() {
+        if !nvidia_key_proxy::catalog::check(&config, probe).await {
+            std::process::exit(1);
+        }
+        return;
+    }
 
     // 构建共享应用状态（不再自调 init_tracing）。
     let state = AppState::new(config);
@@ -83,6 +126,7 @@ async fn main() {
 
     // 构造 warp 路由。
     let routes = build_routes(&state);
+    let monitor = tokio::spawn(state.clone().monitor());
     let addr: SocketAddr = state
         .config
         .listen_addr
@@ -122,6 +166,10 @@ async fn main() {
         server_handles.push(tokio::spawn(fut));
     }
 
+    if server_handles.is_empty() {
+        eprintln!("所有监听地址绑定失败");
+        std::process::exit(1);
+    }
     // 一个独立 daemon：等关停信号一到，**立刻** `notify_waiters` 通知后台 task
     // （坏 key 扫描、冷却计时）停。这样它们的收尾与 warp 在途请求排空**并行**，
     // 而不是先等 drain 全部完成、再串行通知它们走关停分支，缩短整体关闭时延。
@@ -156,7 +204,9 @@ async fn main() {
     }
 
     // drop background-task handle（已由 stop_signal 通知停）。
+    monitor.abort();
     drop(cooldown_handle);
     drop(bad_key_handle);
     drop(bg_stop_handle);
+    nvidia_key_proxy::failure_log::shutdown();
 }

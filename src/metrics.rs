@@ -5,6 +5,17 @@ use prometheus::{
     Counter, CounterVec, Gauge, GaugeVec, Histogram,
 };
 
+pub(crate) fn failure_log_dropped() -> &'static Counter {
+    static DROPPED: OnceLock<Counter> = OnceLock::new();
+    DROPPED.get_or_init(|| {
+        register_counter!(
+            "proxy_failure_log_dropped_total",
+            "失败日志队列溢出或写入失败的记录数"
+        )
+        .unwrap()
+    })
+}
+
 fn request_count() -> &'static Counter {
     static REQUEST_COUNT: OnceLock<Counter> = OnceLock::new();
     REQUEST_COUNT.get_or_init(|| {
@@ -62,16 +73,11 @@ pub fn token_total() -> &'static Counter {
 fn request_latency() -> &'static Histogram {
     static REQUEST_LATENCY: OnceLock<Histogram> = OnceLock::new();
     REQUEST_LATENCY.get_or_init(|| {
-        // 16 个桶：0.005s 起 ×2 上限 ≈ 0.005 * 2^15 ≈ 163.84s。此前是 12 个桶
-        //（止于 10.24s），任何 ≥10s 的请求（流式生成、长 prompt 思考）都落入
-        // `+Inf` 而失去 bisect 下游延迟的能力——长尾全部糊在 +Inf 桶里读不出
-        // 分布。16 桶把 +Inf 推到 ~164s，覆盖典型 `request_timeout_seconds`
-        //（60s）与流式默认超时，使 p99/p999 在真实分布上仍可读。`+Inf` 兜底
-        // 仍存在， blijven 在 >164s 才丢线性度。
+        // 最长有限桶约 655 秒，覆盖默认响应预算。
         register_histogram!(
             "proxy_request_duration_seconds",
             "HTTP 请求延迟（秒）",
-            prometheus::exponential_buckets(0.005, 2.0, 16).unwrap()
+            prometheus::exponential_buckets(0.005, 2.0, 18).unwrap()
         )
         .unwrap()
     })
@@ -355,4 +361,101 @@ impl Metrics {
         key_disabled().set(disabled as f64);
         key_expired().set(expired as f64);
     }
+}
+
+pub(crate) fn observe_body(outcome: &str, seconds: f64) {
+    static DURATION: OnceLock<prometheus::HistogramVec> = OnceLock::new();
+    DURATION
+        .get_or_init(|| {
+            prometheus::register_histogram_vec!(
+                "proxy_body_duration_seconds",
+                "从请求开始到成功响应体结束或中断的时间",
+                &["outcome"],
+                prometheus::exponential_buckets(0.01, 2., 18).unwrap()
+            )
+            .unwrap()
+        })
+        .with_label_values(&[outcome])
+        .observe(seconds);
+}
+
+pub(crate) fn observe_first_text(model: &str, seconds: f64) {
+    static HIST: OnceLock<prometheus::HistogramVec> = OnceLock::new();
+    HIST.get_or_init(|| {
+        prometheus::register_histogram_vec!(
+            "proxy_first_text_seconds",
+            "从请求开始到第一个非空 SSE 正文片段的秒数",
+            &["model"],
+            prometheus::exponential_buckets(0.005, 2., 19).unwrap()
+        )
+        .unwrap()
+    })
+    .with_label_values(&[model])
+    .observe(seconds);
+}
+
+pub(crate) fn observe_headers(model: &str, seconds: f64) {
+    static HIST: OnceLock<prometheus::HistogramVec> = OnceLock::new();
+    HIST.get_or_init(|| {
+        prometheus::register_histogram_vec!(
+            "proxy_headers_seconds",
+            "上游单次请求到收到响应头的秒数",
+            &["model"],
+            prometheus::exponential_buckets(0.005, 2., 19).unwrap()
+        )
+        .unwrap()
+    })
+    .with_label_values(&[model])
+    .observe(seconds);
+}
+
+pub(crate) fn observe_queue(model: &str, seconds: f64) {
+    static HIST: OnceLock<prometheus::HistogramVec> = OnceLock::new();
+    HIST.get_or_init(|| {
+        prometheus::register_histogram_vec!(
+            "proxy_queue_seconds",
+            "等待模型并发槽的秒数",
+            &["model"],
+            prometheus::exponential_buckets(0.005, 2., 19).unwrap()
+        )
+        .unwrap()
+    })
+    .with_label_values(&[model])
+    .observe(seconds);
+}
+
+pub(crate) fn failovers() -> &'static Counter {
+    static COUNT: OnceLock<Counter> = OnceLock::new();
+    COUNT.get_or_init(|| {
+        register_counter!("proxy_model_failovers_total", "切换到备用模型次数").unwrap()
+    })
+}
+
+pub(crate) fn record_reload(outcome: &str) {
+    static COUNT: OnceLock<CounterVec> = OnceLock::new();
+    COUNT
+        .get_or_init(|| {
+            register_counter_vec!("proxy_config_reloads_total", "配置变更结果", &["outcome"])
+                .unwrap()
+        })
+        .with_label_values(&[outcome])
+        .inc();
+}
+pub(crate) fn sample() -> [u64; 4] {
+    [
+        chrono::Utc::now().timestamp() as u64,
+        request_count().get() as u64,
+        request_error().get() as u64,
+        failovers().get() as u64,
+    ]
+}
+pub(crate) fn overview() -> serde_json::Value {
+    let latency = request_latency();
+    let count = latency.get_sample_count();
+    serde_json::json!({
+        "requests":request_count().get(),"success":request_success().get(),"errors":request_error().get(),
+        "tokens":token_total().get(),"failovers":failovers().get(),"retries":retry_attempt_failure().get(),
+        "avg_seconds":if count==0{None}else{Some(latency.get_sample_sum()/count as f64)},
+        "dropped_logs":failure_log_dropped().get()
+    })
 }
