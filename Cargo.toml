@@ -1,8 +1,8 @@
 [package]
 name = "nvidia-key-proxy"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "A lightweight Rust load-balancing proxy for multiple NVIDIA API keys, with per-key rate limiting, health checks, and Prometheus observability"
+description = "A lightweight Rust load-balancing proxy for multiple NVIDIA API keys, with per-key rate limiting, health checks, and a built-in dashboard"
 license = "MIT"
 authors = ["John Peng"]
 repository = "https://github.com/JohnPengC/nvidia-key-proxy"
@@ -15,7 +15,6 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "htt
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
 dotenvy = "0.15"
-prometheus = { version = "0.13", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 tracing-appender = "0.2"

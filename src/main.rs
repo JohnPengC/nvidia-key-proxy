@@ -1,4 +1,3 @@
-mod cli;
 use std::net::SocketAddr;
 
 use tracing::{info, warn};
@@ -44,18 +43,8 @@ const HELP: &str = "NVIDIA Key Proxy — local OpenAI-compatible chat proxy for 
 Usage: nvidia-key-proxy [OPTION]
   (no arguments)          Start the proxy and monitor config.toml for changes
   --validate              Check local configuration only, without network access
-  --check-config          Compare configured models with the upstream catalog
-  --check-config --probe  Run real inference (default: text, first key, consumes quota)
-    --checks LIST         text,stream,tools,json,schema,long (long is opt-in)
-    --probe-timeout-seconds N  Per probe timeout (default 120)
-    --probe-reasoning-effort LEVEL  low,high,max (requires --probe and --model)
-    --model NAME          Only check this model or alias
-    --key-index N         Select a key by position, starting at 1
-    --max-probe-requests N  Refuse the entire plan if it exceeds N POSTs
-  --explain-route NAME    Preview chat routing offline, no key needed
-    --requires LIST       tools,images,audio,structured_output,streaming
-    --prompt-tokens N     Test estimated input against prompt limits
-  --json                  Print a JSON report for a check or preview
+  --check-config          Validate local configuration (same as --validate)
+  --check-keys            Check catalog access for each key without inference
   -h, --help              Show this help without loading credentials
   -V, --version           Print the package version
 
@@ -73,7 +62,11 @@ async fn main() {
         println!("nvidia-key-proxy {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    let Some(mode) = cli::Mode::parse(&args) else {
+    if !(args.is_empty()
+        || args == ["--validate"]
+        || args == ["--check-config"]
+        || args == ["--check-keys"])
+    {
         eprintln!("{HELP}");
         std::process::exit(2);
     };
@@ -89,22 +82,53 @@ async fn main() {
         .with_max_level(tracing::Level::WARN)
         .with_writer(std::io::stderr)
         .finish();
-    let config = tracing::subscriber::with_default(startup, || {
-        if matches!(mode, cli::Mode::Explain { .. }) {
-            Config::load_for_preview()
-        } else {
-            Config::load()
-        }
-    })
-    .unwrap_or_else(|e| {
+    let config = tracing::subscriber::with_default(startup, Config::load).unwrap_or_else(|e| {
         eprintln!("Failed to load configuration: {}", e);
         std::process::exit(1);
     });
 
-    if !matches!(mode, cli::Mode::Serve) {
-        if !mode.run(&config).await {
-            std::process::exit(1);
+    if args == ["--check-keys"] {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(std::time::Duration::from_secs(
+                config.health_check.timeout_seconds,
+            ))
+            .build()
+            .unwrap();
+        let mut ok = true;
+        for (i, key) in config.keys.iter().enumerate() {
+            let result = client
+                .get(format!(
+                    "{}/v1/models",
+                    config.base_url.trim_end_matches('/')
+                ))
+                .bearer_auth(key)
+                .send()
+                .await;
+            match result {
+                Ok(r) => {
+                    println!("Key #{} catalog HTTP {}", i + 1, r.status());
+                    ok &= r.status().is_success();
+                    if r.status() == 429 || r.headers().contains_key("retry-after") {
+                        ok = false;
+                        break;
+                    }
+                }
+                Err(_) => {
+                    eprintln!("Key #{} connection failed", i + 1);
+                    ok = false;
+                    break;
+                }
+            }
         }
+        if !ok {
+            std::process::exit(1)
+        }
+        return;
+    }
+    if !args.is_empty() {
+        println!("Configuration valid");
         return;
     }
     let _log_guard = init_tracing(&config);
@@ -112,7 +136,7 @@ async fn main() {
     // 构建共享应用状态（不再自调 init_tracing）。
     let state = AppState::new(config);
     // 让指标反映 key pool 的初始状态。
-    state.key_pool.refresh_metrics().await;
+    state.key_pool.refresh_readiness().await;
 
     // 启动后台 task。
     let cooldown_handle = {
@@ -135,7 +159,6 @@ async fn main() {
     // 构造 warp 路由。
     let routes = build_routes(&state);
     let monitor = tokio::spawn(state.clone().monitor());
-    let probes = tokio::spawn(state.clone().scheduled_probes());
     let addr: SocketAddr = state
         .config
         .listen_addr
@@ -158,10 +181,7 @@ async fn main() {
 
     let mut server_handles = Vec::new();
     for a in addrs {
-        info!(
-            "监听于 {}，指标路径 {}",
-            a, state.config.observability.metrics_path
-        );
+        info!("监听于 {}，监控面板 /dashboard", a);
         let listener = match tokio::net::TcpListener::bind(a).await {
             Ok(x) => x,
             Err(e) => {
@@ -196,7 +216,6 @@ async fn main() {
 
     // 先等关停信号，再给在途请求一个硬上限排空时间。
     await_shutdown_signal().await;
-    probes.abort();
     info!("收到关停信号，开始排空在途请求……");
 
     // 等所有监听者关停，或超时硬墙到——后者强退，避免坏 client 把进程卡死。

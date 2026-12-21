@@ -14,7 +14,6 @@ fn config(base: &str) -> Config {
     c.base_url = base.into();
     c.allow_local_base_url = true;
     c.retry.max_retries = 0;
-    c.empty_shell_probe_before_retry = false;
     c.rate_limiter.burst = 20;
     c
 }
@@ -51,7 +50,7 @@ async fn preflight_does_not_spend_tokens() {
     let mut c = config("http://127.0.0.1:1");
     c.rate_limiter.burst = 1;
     c.rate_limiter.token_wait_ms = 0;
-    c.request_max_prompt_tokens = 1;
+    c.request_body_max_bytes = 1;
     let state = AppState::new(c);
     for _ in 0..2 {
         assert_eq!(chat(&state, "m").await.status(), 413);
@@ -115,34 +114,11 @@ async fn shell_server() -> MockServer {
     up
 }
 #[tokio::test]
-async fn one_retry_means_two_attempts() {
-    let up = shell_server().await;
-    let mut c = config(&up.uri());
-    c.retry.max_retries = 1;
-    c.empty_shell_retry_attempts = 1;
-    let r = chat(&AppState::new(c), "a").await;
-    assert_eq!(r.status(), 502);
-    assert_eq!(up.received_requests().await.unwrap().len(), 2);
-}
-#[tokio::test]
 async fn shell_diagnostics_exclude_content() {
     let up = shell_server().await;
     let r = chat(&AppState::new(config(&up.uri())), "a").await;
     assert_eq!(r.status(), 502);
     assert!(!String::from_utf8_lossy(r.body()).contains("secret prompt"));
-}
-#[tokio::test]
-async fn breaker_only_affects_failing_model() {
-    let up = shell_server().await;
-    let mut c = config(&up.uri());
-    c.circuit_breaker_threshold = 2;
-    let state = AppState::new(c);
-    for _ in 0..2 {
-        assert_eq!(chat(&state, "a").await.status(), 502);
-        assert_eq!(chat(&state, "b").await.status(), 200);
-    }
-    assert_eq!(chat(&state, "a").await.status(), 503);
-    assert_eq!(up.received_requests().await.unwrap().len(), 4);
 }
 #[tokio::test]
 async fn cancellation_while_waiting_for_token_releases_load() {
@@ -162,7 +138,9 @@ async fn cancellation_while_waiting_for_token_releases_load() {
 async fn stalled_stream(model: &str) -> (AppState, reqwest::Response) {
     let upstream = warp::any().map(|| {
         let first = futures_util::stream::once(async {
-            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"data: {\"choices\":[{}]}\n\n"))
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            ))
         });
         let body = warp::reply::stream(first.chain(futures_util::stream::pending()))
             .into_response()
@@ -176,10 +154,8 @@ async fn stalled_stream(model: &str) -> (AppState, reqwest::Response) {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(warp::serve(upstream).incoming(listener).run());
     let mut c = config(&format!("http://{addr}"));
-    c.request_timeout_streaming_seconds = 1;
-    c.concurrency_queue_timeout_ms = 30;
-    c.concurrency_limit_per_model
-        .insert(model.into(), if model == "queue" { 1 } else { 4 });
+    c.timeout.stream_idle_seconds = 1;
+    c.max_concurrency_per_key = 1;
     let state = AppState::new(c);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -207,20 +183,6 @@ async fn stream_owns_key_until_disconnect() {
     .unwrap();
 }
 #[tokio::test]
-async fn gauge_counts_occupied_slots() {
-    let (_state, r) = stalled_stream("gauge").await;
-    let g = nvidia_key_proxy::metrics::concurrency_current().with_label_values(&["gauge"]);
-    assert_eq!(g.get(), 1.);
-    drop(r);
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while g.get() != 0. {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-}
-#[tokio::test]
 async fn idle_stream_terminates_without_replay() {
     let (state, mut r) = stalled_stream("idle").await;
     let next = tokio::time::timeout(Duration::from_secs(2), r.chunk())
@@ -231,97 +193,19 @@ async fn idle_stream_terminates_without_replay() {
 }
 
 #[tokio::test]
-async fn config_check_groups_aliases_and_reports_retirement() {
-    let up = MockServer::start().await;
-    Mock::given(matchers::method("GET"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[]})))
-        .expect(1)
-        .mount(&up)
-        .await;
-    Mock::given(matchers::method("POST"))
-        .respond_with(ResponseTemplate::new(410))
-        .expect(1)
-        .mount(&up)
-        .await;
-    let tmp = std::env::temp_dir().join(format!("nvidia-check-{}.toml", std::process::id()));
-    std::fs::write(&tmp,format!("listen_addr='127.0.0.1:0'\nbase_url='{}'\nallow_local_base_url=true\n[model_aliases]\nfirst='gone'\nsecond='gone'\n",up.uri())).unwrap();
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_nvidia-key-proxy"));
-    let output = command
-        .env_clear()
-        .env("NVIDIA_CONFIG_PATH", &tmp)
-        .env("NVIDIA_KEYS", KEY)
-        .args(["--check-config", "--probe"])
-        .kill_on_drop(true);
-    let res = tokio::time::timeout(Duration::from_secs(3), output.output()).await;
-    std::fs::remove_file(tmp).unwrap();
-    let out = res.unwrap().unwrap();
-    let s = String::from_utf8(out.stdout).unwrap();
-    assert!(!out.status.success());
-    for word in ["first", "second", "gone", "retired"] {
-        assert!(s.contains(word), "{s}");
-    }
-    assert!(!s.contains(KEY));
-}
-#[test]
-fn conflicting_caps_rejected() {
-    let mut c = config("http://127.0.0.1:1");
-    c.model_aliases.insert("alias".into(), "target".into());
-    c.concurrency_limit_per_model.insert("alias".into(), 2);
-    c.concurrency_limit_per_model.insert("target".into(), 3);
-    assert!(c.validate().is_err());
-}
-#[tokio::test]
-async fn retired_model_short_circuits_other_aliases() {
+async fn retired_model_short_circuits_repeat_calls() {
     let up = MockServer::start().await;
     Mock::given(matchers::method("POST"))
         .respond_with(ResponseTemplate::new(410).set_body_json(json!({"detail":"end of life"})))
         .mount(&up)
         .await;
-    let mut c = config(&up.uri());
-    c.model_aliases.insert("alias".into(), "retired".into());
+    let c = config(&up.uri());
     let state = AppState::new(c);
-    assert_eq!(chat(&state, "alias").await.status(), 410);
+    assert_eq!(chat(&state, "retired").await.status(), 410);
     assert_eq!(chat(&state, "retired").await.status(), 410);
     assert_eq!(up.received_requests().await.unwrap().len(), 1);
 }
 
-#[test]
-fn defaults_match_quick_start() {
-    let defaults: Config = toml::from_str("").unwrap();
-    let sample: Config = toml::from_str(include_str!("../config.toml.example")).unwrap();
-    assert_eq!(
-        defaults.request_timeout_seconds,
-        sample.request_timeout_seconds
-    );
-    assert_eq!(defaults.listen_addr, sample.listen_addr);
-    let code = include_str!("../README.md")
-        .split("```toml")
-        .nth(1)
-        .unwrap()
-        .split("```")
-        .next()
-        .unwrap();
-    let quick: Config = toml::from_str(&code.replace(
-        "request_timeout_seconds = 600",
-        "request_timeout_seconds = 131",
-    ))
-    .unwrap();
-    assert_eq!(quick.request_timeout_seconds, 131);
-}
-#[tokio::test]
-async fn tool_schema_is_counted_before_forwarding() {
-    let mut c = config("http://127.0.0.1:1");
-    c.request_max_prompt_tokens = 100;
-    let state = AppState::new(c);
-    let body = json!({"model":"tool","messages":[],"tools":[{"type":"function","function":{"name":"f","description":"a".repeat(1000)}}]});
-    let r = request()
-        .method("POST")
-        .path("/v1/chat/completions")
-        .json(&body)
-        .reply(&build_routes(&state))
-        .await;
-    assert_eq!(r.status(), 413);
-}
 #[tokio::test]
 async fn liveness_is_independent_of_readiness() {
     let state = AppState::new(config("http://127.0.0.1:1"));
@@ -330,7 +214,7 @@ async fn liveness_is_independent_of_readiness() {
     assert_eq!(request().path("/health").reply(&filter).await.status(), 503);
 }
 #[tokio::test]
-async fn queue_timeout_keeps_tokens() {
+async fn busy_key_keeps_tokens() {
     let (state, first) = stalled_stream("queue").await;
     let before = state.key_pool.snapshot().await[0]["available_tokens"]
         .as_f64()
@@ -350,21 +234,24 @@ async fn first_text_metric_ignores_reasoning_and_counts_once() {
         .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
         .mount(&up)
         .await;
-    let mut c = config(&up.uri());
-    c.model_aliases
-        .insert("client".into(), "text_metric".into());
+    let c = config(&up.uri());
     let state = AppState::new(c);
     let r = request()
         .method("POST")
         .path("/v1/chat/completions")
-        .json(&json!({"model":"client","stream":true}))
+        .json(&json!({"model":"text_metric","stream":true}))
         .reply(&build_routes(&state))
         .await;
     assert_eq!(r.status(), 200);
-    assert!(state
-        .metrics
-        .render()
-        .contains("proxy_first_text_seconds_count{model=\"text_metric\"} 1"));
+    let r = request()
+        .header("host", "localhost")
+        .remote_addr("127.0.0.1:1234".parse().unwrap())
+        .path("/dashboard/api")
+        .reply(&build_routes(&state))
+        .await;
+    let data: Value = serde_json::from_slice(r.body()).unwrap();
+    assert_eq!(data["models"]["text_metric"]["text"]["count"], 1);
+    assert!(data["stats"]["first_text_seconds"].is_number());
 }
 
 #[tokio::test]
@@ -406,45 +293,4 @@ fn public_listeners_require_auth_or_an_explicit_opt_in() {
     assert!(c.validate().is_ok());
     c.auth = toml::from_str("enabled=true\nbearer_token='secret-local'").unwrap();
     assert!(c.validate().is_ok());
-}
-
-#[tokio::test]
-async fn shrink_counts_live_streams_across_reloads() {
-    let (state, first) = stalled_stream("resize").await;
-    let client = reqwest::Client::new();
-    let url = first.url().clone();
-    let stream = || {
-        client
-            .post(url.clone())
-            .json(&json!({"model":"resize","stream":true}))
-            .send()
-    };
-    let mut second = stream().await.unwrap();
-    assert!(second.chunk().await.unwrap().is_some());
-    let mut c = state.config.clone();
-    c.concurrency_limit_per_model.insert("resize".into(), 1);
-    state.reload(c.clone()).await.unwrap();
-    let wait_for = |n: u64| {
-        let pool = state.key_pool.clone();
-        tokio::time::timeout(Duration::from_secs(1), async move {
-            while pool.snapshot().await[0]["in_flight"] != n {
-                tokio::task::yield_now().await;
-            }
-        })
-    };
-    assert_eq!(stream().await.unwrap().status(), 503);
-    drop(first);
-    wait_for(1).await.unwrap();
-    assert_eq!(stream().await.unwrap().status(), 503);
-    drop(second);
-    wait_for(0).await.unwrap();
-    let third = stream().await.unwrap();
-    assert_eq!(third.status(), 200);
-    c.concurrency_limit_per_model.clear();
-    state.reload(c.clone()).await.unwrap();
-    let fourth = stream().await.unwrap();
-    assert_eq!(fourth.status(), 200);
-    c.concurrency_limit_per_model.insert("resize".into(), 2);
-    state.reload(c).await.unwrap();
-    assert_eq!(stream().await.unwrap().status(), 503);
 }

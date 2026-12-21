@@ -24,6 +24,6 @@ $env:NVIDIA_KEYS = [System.Net.NetworkCredential]::new('', $secret).Password
 if ($LASTEXITCODE -eq 0) { .\nvidia-key-proxy.exe }
 ```
 
-默认只监听本机。打开 [Dashboard](http://127.0.0.1:8888/dashboard) 查看状态。将 OpenAI Chat Completions 客户端的 Base URL 设为 `http://127.0.0.1:8888/v1`，模型填 `my-chat`、`my-reasoning` 或 `qwen-fast`，默认本机鉴权关闭时客户端密钥可填 `local`。模型可用性取决于 NVIDIA 账号。更换模型请编辑 `config.toml` 的 `[model_aliases]`。推理可能消耗额度。
+打开 [Dashboard](http://127.0.0.1:8888/dashboard) 查看运行状态。在 OpenAI Chat Completions 客户端或 Magpie 中填入 `http://127.0.0.1:8888/v1`，从 [模型目录](http://127.0.0.1:8888/v1/models) 选择完整模型 ID。默认本机设置下客户端密钥可填 `local`。推理会消耗额度。升级时使用新版示例重新配置，旧别名与备用链已移除。
 
-The sample listens on loopback only. Use Chat Completions with base URL `http://127.0.0.1:8888/v1`, model `my-chat` or `my-reasoning` (GLM) or `qwen-fast` (Qwen) and client key `local` under the default local settings. Inference consumes quota. Stop with Ctrl+C and close the terminal to clear its environment. See the [project guide](https://github.com/JohnPengC/nvidia-key-proxy) for authentication and failover.
+Use the base URL above and an upstream model ID. Use `local` as the client key only under the default loopback settings. Set `NVIDIA_KEYS` to comma-separated keys for independent credentials. Configure shared account limits in the sample file. Inference consumes quota. Press Ctrl+C to stop and close the terminal to clear its environment. [Project guide](https://github.com/JohnPengC/nvidia-key-proxy)

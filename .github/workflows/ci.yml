@@ -29,6 +29,6 @@ jobs:
           python3 scripts/poke_413.py
           python3 scripts/probe_context_window.py demo/model 1000 2000
       - name: Check release CLI against a local model catalog
-        run: cargo test --release --locked --test reliability config_check_groups_aliases_and_reports_retirement
-      - name: Exercise model switching and live configuration
-        run: cargo test --release --locked --test operations --test compatibility
+        run: cargo test --release --locked --test compatibility check_keys_calls_only_catalog_and_redacts_keys
+      - name: Exercise key rotation and live configuration
+        run: cargo test --release --locked --test operations --test pool_contract --test compatibility

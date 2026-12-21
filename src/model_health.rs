@@ -49,7 +49,6 @@ struct Slice {
     failed_before_headers: u64,
     last_done: Option<i64>,
     state: Option<&'static str>,
-    switches: BTreeMap<&'static str, u64>,
     outcomes: BTreeMap<&'static str, u64>,
 }
 
@@ -60,7 +59,6 @@ pub(crate) enum Event {
     Tool(Duration),
     End(Duration, &'static str),
     Degraded,
-    Switch(&'static str),
 }
 
 #[derive(Default)]
@@ -99,7 +97,6 @@ impl Window {
                 }
             }
             Event::Degraded => s.state = Some("degraded"),
-            Event::Switch(reason) => *s.switches.entry(reason).or_default() += 1,
         }
     }
     fn summary(&self) -> Value {
@@ -115,9 +112,6 @@ impl Window {
             total.failed_before_headers += s.failed_before_headers;
             total.state = s.state.or(total.state);
             total.last_done = s.last_done.or(total.last_done);
-            for (&k, &v) in &s.switches {
-                *total.switches.entry(k).or_default() += v;
-            }
             for (&k, &v) in &s.outcomes {
                 *total.outcomes.entry(k).or_default() += v;
             }
@@ -129,7 +123,7 @@ impl Window {
             .map(|ms| (ms * 12).div_ceil(10000).max(1));
         json!({"trend":trend,"headers":headers,"tool":total.tool.json(),"text":total.text.json(),"stream":total.stream.json(),
             "suggested_header_seconds":suggested,"attempts":attempts,"http_ok":total.http_ok,
-            "switches":total.switches,"sse":total.outcomes,"last_done":total.last_done,
+            "sse":total.outcomes,"last_done":total.last_done,
             "state":total.state.unwrap_or("unknown")})
     }
 }
@@ -147,6 +141,19 @@ impl Default for History {
     }
 }
 impl History {
+    pub fn snapshot(&self) -> Value {
+        let names: Vec<_> = self.models.lock().unwrap().keys().cloned().collect();
+        Value::Object(
+            names
+                .into_iter()
+                .map(|m| {
+                    let v = self.summary(&m);
+                    (m, v)
+                })
+                .collect(),
+        )
+    }
+
     pub fn record(&self, model: &str, event: Event) {
         if model == "_unknown" {
             return;

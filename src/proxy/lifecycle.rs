@@ -4,11 +4,6 @@ use crate::key_pool::KeyStateHandle;
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use std::time::{Duration, Instant};
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
-use tokio::sync::Notify;
 use warp::Reply;
 
 pub(super) struct InFlightGuard(pub KeyStateHandle);
@@ -25,149 +20,192 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// 所有配置快照共用。没有上限时也计数，方便在线增加上限。
-#[derive(Default)]
-pub(super) struct ModelSlots {
-    limits: HashMap<String, u32>,
-    active: HashMap<String, Occupancy>,
-}
+use super::{activity::RequestGuard, dispatch::failure, StatusCode};
+use crate::protocol::{frame, Frame};
+use bytes::Bytes;
 
-#[derive(Default)]
-struct Occupancy {
-    running: usize,
-    waiting: usize,
-    queue: Arc<Queue>,
-}
-
-#[derive(Default)]
-struct Queue {
-    // 每个目标只有队首等待名额，取消时自动将排队权交给下一位。
-    front: tokio::sync::Mutex<()>,
-    changed: Notify,
-}
-
-impl ModelSlots {
-    pub fn resize(&mut self, limits: HashMap<String, u32>) {
-        self.limits = limits;
-        for entry in self.active.values() {
-            entry.queue.changed.notify_one();
-        }
+// Do not let comments, usage-only packets or empty role deltas extend the deadline.
+fn meaningful(line: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(line) else {
+        return false;
+    };
+    match frame(text) {
+        Frame::Error => true,
+        Frame::Json(v) => v["choices"].as_array().is_some_and(|choices| {
+            choices.iter().any(|choice| {
+                let d = &choice["delta"];
+                [
+                    &d["content"],
+                    &d["reasoning_content"],
+                    &d["reasoning"],
+                    &d["refusal"],
+                    &choice["text"],
+                ]
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                    || d["tool_calls"].as_array().is_some_and(|v| !v.is_empty())
+                    || d["function_call"].is_object()
+                    || d["audio"].is_object()
+            })
+        }),
+        _ => false,
     }
 }
-
-pub(super) struct ConcurrencyGuard {
-    slots: Arc<Mutex<ModelSlots>>,
-    model: String,
-    current: Option<prometheus::Gauge>,
-}
-
-impl ConcurrencyGuard {
-    pub async fn acquire(slots: &Arc<Mutex<ModelSlots>>, model: &str, label: &str) -> Self {
-        let mut guard = Self {
-            slots: slots.clone(),
-            model: model.into(),
-            current: None,
-        };
-        let queue = {
-            let mut slots = slots.lock().unwrap();
-            let entry = slots.active.entry(model.to_owned()).or_default();
-            entry.waiting += 1;
-            entry.queue.clone()
-        };
-        let _front = queue.front.lock().await;
-        loop {
-            {
-                let mut slots = slots.lock().unwrap();
-                let limit = slots.limits.get(model).copied().unwrap_or(0);
-                let entry = slots.active.get_mut(model).unwrap();
-                if limit == 0 || entry.running < limit as usize {
-                    entry.waiting -= 1;
-                    entry.running += 1;
-                    break;
+impl super::Proxy {
+    pub(super) async fn guard_body(
+        &self,
+        response: warp::reply::Response,
+        key: InFlightGuard,
+        slot: Option<tokio::sync::OwnedSemaphorePermit>,
+        timeout: &crate::Timeout,
+        start: Instant,
+        activity: RequestGuard,
+    ) -> warp::reply::Response {
+        let id = activity.id();
+        let (parts, body) = response.into_parts();
+        let sse = parts
+            .headers
+            .get("content-type")
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|s| {
+                s.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("text/event-stream")
+            });
+        let mut body = body.into_data_stream();
+        let total = start + Duration::from_secs(timeout.request_seconds);
+        let idle = Duration::from_secs(timeout.stream_idle_seconds);
+        let mut lines = crate::protocol::Lines::default();
+        let mut prefix = Vec::new();
+        if sse {
+            let first =
+                total.min(Instant::now() + Duration::from_secs(timeout.first_content_seconds));
+            loop {
+                if Instant::now() >= first {
+                    return failure(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "first_content_timeout",
+                        "No stream content before deadline",
+                        id,
+                        None,
+                    );
                 }
-            }
-            // notify_one 保留一次未消费的通知，避免检查后、挂起前发生释放。
-            queue.changed.notified().await;
-        }
-        let gauge = crate::metrics::concurrency_current().with_label_values(&[label]);
-        gauge.inc();
-        guard.current = Some(gauge);
-        guard
-    }
-}
-
-impl Drop for ConcurrencyGuard {
-    fn drop(&mut self) {
-        let mut slots = self.slots.lock().unwrap();
-        let entry = slots.active.get_mut(&self.model).unwrap();
-        if let Some(current) = &self.current {
-            current.dec();
-            entry.running -= 1;
-            if entry.waiting > 0 {
-                entry.queue.changed.notify_one();
-            }
-        } else {
-            entry.waiting -= 1;
-        }
-        if entry.running == 0 && entry.waiting == 0 {
-            slots.active.remove(&self.model);
-        }
-    }
-}
-
-/// 首次响应后不再重放。流结束、读失败、超时或下游取消都会释放两个 guard。
-pub(super) fn guard_body(
-    response: warp::reply::Response,
-    key: InFlightGuard,
-    slot: ConcurrencyGuard,
-    idle: Option<Duration>,
-    start: Instant,
-) -> warp::reply::Response {
-    let (parts, body) = response.into_parts();
-    let state = (
-        body.into_data_stream(),
-        key,
-        slot,
-        StreamTimer {
-            start,
-            outcome: "cancelled",
-        },
-    );
-    let guarded = warp::reply::stream(futures_util::stream::try_unfold(
-        state,
-        move |(mut body, key, slot, timer)| async move {
-            let item = if let Some(limit) = idle {
-                match tokio::time::timeout(limit, body.next()).await {
-                    Ok(item) => item,
+                match tokio::time::timeout_at(first.into(), body.next()).await {
+                    Ok(Some(Ok(chunk))) => {
+                        let mut ready = false;
+                        lines.feed(&chunk, |line, complete| {
+                            ready |= complete && meaningful(line)
+                        });
+                        if prefix.len() + chunk.len() > 2 * 1024 * 1024 {
+                            return failure(
+                                StatusCode::BAD_GATEWAY,
+                                "stream_prefix_limit",
+                                "Too much data before stream content",
+                                id,
+                                None,
+                            );
+                        }
+                        prefix.extend_from_slice(&chunk);
+                        if ready {
+                            break;
+                        }
+                    }
+                    Ok(None) if lines.finish().is_some_and(|b| meaningful(&b)) => break,
+                    Ok(_) => {
+                        return failure(
+                            StatusCode::BAD_GATEWAY,
+                            "empty_stream",
+                            "Upstream closed before stream content",
+                            id,
+                            None,
+                        )
+                    }
                     Err(_) => {
-                        timer.finish("idle_timeout");
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "upstream stream idle timeout",
-                        ));
+                        return failure(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "first_content_timeout",
+                            "No stream content before deadline",
+                            id,
+                            None,
+                        )
                     }
                 }
-            } else {
-                body.next().await
-            };
-            match item {
-                Some(Ok(chunk)) => Ok(Some((chunk, (body, key, slot, timer)))),
-                Some(Err(e)) => {
-                    timer.finish("read_error");
-                    Err(std::io::Error::other(e))
-                }
-                None => {
-                    timer.finish("complete");
-                    Ok(None)
-                }
             }
-        },
-    ));
-    warp::reply::Response::from_parts(parts, guarded.into_response().into_body())
+        }
+        activity.stage("streaming", None);
+        // The prefetched bytes will pass through the idle detector once.
+        let lines = crate::protocol::Lines::default();
+        let body =
+            futures_util::stream::iter((!prefix.is_empty()).then(|| Ok(Bytes::from(prefix))))
+                .chain(body);
+        let state = (
+            body,
+            key,
+            slot,
+            StreamTimer {
+                metrics: self.metrics.clone(),
+                outcome: "cancelled",
+            },
+            activity,
+            lines,
+            Instant::now(),
+        );
+        let guarded = warp::reply::stream(futures_util::stream::try_unfold(
+            state,
+            move |(mut body, key, slot, timer, activity, mut lines, mut last)| async move {
+                let deadline = total.min(last + idle);
+                let item = if Instant::now() >= deadline {
+                    None
+                } else {
+                    tokio::time::timeout_at(deadline.into(), body.next())
+                        .await
+                        .ok()
+                };
+                match item {
+                    None => {
+                        timer.finish(if deadline == total {
+                            "request_timeout"
+                        } else {
+                            "idle_timeout"
+                        });
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "upstream stream deadline",
+                        ))
+                    }
+                    Some(Some(Ok(chunk))) => {
+                        if !sse {
+                            last = Instant::now()
+                        } else {
+                            lines.feed(&chunk, |line, complete| {
+                                if complete && meaningful(line) {
+                                    last = Instant::now()
+                                }
+                            })
+                        }
+                        Ok(Some((
+                            chunk,
+                            (body, key, slot, timer, activity, lines, last),
+                        )))
+                    }
+                    Some(Some(Err(e))) => {
+                        timer.finish("read_error");
+                        Err(std::io::Error::other(e))
+                    }
+                    Some(None) => {
+                        timer.finish("complete");
+                        Ok(None)
+                    }
+                }
+            },
+        ));
+        warp::reply::Response::from_parts(parts, guarded.into_response().into_body())
+    }
 }
-
 struct StreamTimer {
-    start: Instant,
+    metrics: std::sync::Arc<crate::metrics::Metrics>,
     outcome: &'static str,
 }
 impl StreamTimer {
@@ -178,36 +216,8 @@ impl StreamTimer {
 
 impl Drop for StreamTimer {
     fn drop(&mut self) {
-        crate::metrics::observe_body(self.outcome, self.start.elapsed().as_secs_f64());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn resizing_wakes_queue_and_cancellation_releases_turn() {
-        let slots = Arc::new(Mutex::new(ModelSlots::default()));
-        let resize = |n| {
-            slots
-                .lock()
-                .unwrap()
-                .resize(HashMap::from([("a".into(), n)]))
-        };
-        let next = || ConcurrencyGuard::acquire(&slots, "a", "queue-test");
-        resize(1);
-        let first = next().await;
-        assert!(tokio::time::timeout(Duration::from_millis(1), next())
-            .await
-            .is_err());
-        let second = next();
-        tokio::pin!(second);
-        assert!(futures_util::poll!(&mut second).is_pending());
-        resize(2);
-        let second = tokio::time::timeout(Duration::from_secs(1), second)
-            .await
-            .unwrap();
-        drop((first, second));
-        assert!(slots.lock().unwrap().active.is_empty());
+        if self.outcome != "complete" {
+            self.metrics.event(self.outcome);
+        }
     }
 }

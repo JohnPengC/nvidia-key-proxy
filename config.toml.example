@@ -1,125 +1,29 @@
-# Copy to config.toml. Keep actual credentials outside Git.
-# 复制到 config.toml，设置 NVIDIA_KEYS 后运行 nvidia-key-proxy --validate。
-# 完整字段、默认值与热加载范围见 docs/reference.md 和 docs/README.zh-CN.md。
-
-listen_addr = "127.0.0.1:8888"
-# 上游根地址不带 /v1。客户端 SDK 则应填写 http://127.0.0.1:8888/v1。
-base_url = "https://integrate.api.nvidia.com"
-# NVIDIA_KEYS 优先于这里的列表，多把密钥用英文逗号分隔。
+# Copy to config.toml. Supply keys here OR set NVIDIA_KEYS (comma-separated).
+# Never commit config.toml. Group credentials that share an account quota.
 keys = []
+# listen_addr = "127.0.0.1:8888"
+# max_concurrency = 16
+# max_concurrency_per_key = 2
 
-# 顶层字段必须放在第一个 [表名] 之前。
-# 所有尝试共享交付前的总时限。非流式响应交付后，每次等待读取也受此时限约束。0 关闭。
-request_timeout_seconds = 600
-# 流式请求的准备时限和单次读空闲时限，0 继承主时限。
-request_timeout_streaming_seconds = 0
-# 有备用目标和剩余重试预算时，可单独限制单个模型响应头的等待时间。
-# model_fallback_timeout_seconds = 180
-# 按真实模型 ID 设置独立响应头时限，最后一个候选也生效。
-# model_header_timeout_seconds = { "z-ai/glm-5.3-flash" = 180 }
+[timeout]
+connect_seconds = 10
+response_headers_seconds = 30
+first_content_seconds = 60
+stream_idle_seconds = 90
+request_seconds = 300
 
-# 提示长度按近似 token 数计算。0 不设全局上限。请求体默认最多 32 MiB。
-request_max_prompt_tokens = 0
-# request_max_prompt_tokens_per_model = { "my-chat" = 90000 }
-# request_body_max_bytes = 33554432
-# 多个别名指向同一上游目标时共享并发配额。空表表示不限制。
-# concurrency_limit_per_model = { "my-chat" = 4 }
-# concurrency_queue_timeout_ms = 5000
+[retry]
+# Shared retry budget. By default only 429 and 401 without Retry-After can switch keys.
+max_retries = 2
+# Optional first-attempt retry for fast connection failures or HTTP 500/502.
+retry_transient = false
 
-inject_stream_usage = true
-synthesize_empty_choices = true
-retry_on_empty_shell = true
-empty_shell_retry_max_tokens = 8192
-# 这是停止空壳重试的软阈值，不会单独触发 413。
-empty_shell_no_retry_prompt_tokens = 90000
-# empty_shell_retry_attempts = 2
-# empty_shell_probe_before_retry = true
-# empty_shell_pre_clamp_max_tokens = { "z-ai/glm-5.2" = 8192 }
-# circuit_breaker_threshold = 3
-# circuit_breaker_per_model = true
-# retry_on_500 = true
-# retry_on_503 = true
-
-[rate_limiter]
-# 每把密钥独立限速。请按账号配额调整，0 表示关闭单钥限速。
-qps_per_key = 0.65
-burst = 8
-token_wait_ms = 200
-# 总限速按进程共享，默认关闭。启用前请按实际账号额度调整。
-qps_total = 0
-burst_total = 8
-
-# 如前两把密钥共享账号，可额外限制该组。序号从 1 开始，按最终密钥列表计算。
+# Optional shared quota, with one-based key positions.
 # [rate_limiter.groups.team]
 # key_indices = [1, 2]
 # qps = 0.5
-# burst = 2
+# burst = 1
 
-[cooldown]
-base_seconds = 60
-max_seconds = 600
-scan_interval_seconds = 5
-
-[health_check]
-interval_seconds = 30
-timeout_seconds = 5
-max_consecutive_failures = 3
-
-[observability]
-enable_metrics = true
-metrics_path = "/metrics"
-log_level = "info"
-
-[retry]
-# 首次之外的总推理次数，包含模型切换和空壳重试。
-max_retries = 3
-backoff_base_ms = 200
-backoff_max_ms = 2000
-auth_fail_threshold = 3
-max_key_switches = 3
-
-[auth]
-# 非回环部署建议启用，并通过 NVIDIA_AUTH_BEARER_TOKEN 设置客户端令牌。
-enabled = false
-bearer_token = ""
-# 管理接口默认关闭。按需设置 NVIDIA_AUTH_ADMIN_TOKEN，避免复用客户端令牌。
-admin_token = ""
-
-[model_aliases]
-# 用 --check-config 核对目录，按需加 --probe 发起真实推理。
-# 两个入口均请求 GLM。启用下方备用链和别名窗口后，分别用于日常任务和复杂推理。
-"my-chat" = "z-ai/glm-5.3-flash"
-"my-reasoning" = "z-ai/glm-5.3-flash"
-# 直接调用 Qwen，不先等待 GLM。此别名本身不启用故障转移。
-"qwen-fast" = "qwen/qwen4-35b-a3b"
-
-# 主备均使用实际模型 ID。按顺序填写 1～4 个备用目标。
-# 启用前确认备用模型支持当前请求的工具、图片与上下文长度。
-# [model_fallbacks]
-# "z-ai/glm-5.3-flash" = ["qwen/qwen4-35b-a3b"]
-
-# 启用上面的备用链后，可单独限制某个别名等待主模型响应头的时间。
-# [alias_fallback_timeout_seconds]
-# "my-chat" = 30
-# "my-reasoning" = 180
-
-# 可选。主模型连续两次慢响应后暂时优先使用兼容备用，冷却后用正常请求试恢复。
-# [slow_model]
-# header_seconds = 90
-# consecutive = 2
-# cooldown_seconds = 120
-
-# 可选。会消耗真实额度。每个间隔轮到一个已配置的真实模型，不使用用户消息。
-# [scheduled_probe]
-# interval_seconds = 1800
-# timeout_seconds = 180
-# models = ["z-ai/glm-5.3-flash", "qwen/qwen4-35b-a3b"]
-
-# 可选。只筛选备用目标，按实际验证结果填写，下面是虚构的文本目标。
-# false 表示携带该类输入或要求时跳过它。未声明的能力仍可尝试。
-# [model_capabilities."vendor/text-only"]
-# tools = false
-# images = false
-# audio = false
-# structured_output = false
-# streaming = true
+# [auth]
+# enabled = true
+# Supply NVIDIA_AUTH_BEARER_TOKEN in the environment.

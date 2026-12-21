@@ -19,7 +19,6 @@ fn test_config() -> Config {
         listen_addr = "127.0.0.1:0"
         base_url = "http://example.com"
         keys = ["dummy_key"]
-        request_timeout_seconds = 60
         [rate_limiter]
         qps_per_key = 1.0
         burst = 1
@@ -67,75 +66,17 @@ async fn health_endpoint_returns_503_before_startup_check_completes() {
 }
 
 #[tokio::test]
-async fn metrics_enabled_returns_200() {
-    let mut cfg = test_config();
-    cfg.observability.enable_metrics = true;
-    let state = AppState::new(cfg);
-    state.metrics.inc_request();
-    let filter = build_routes(&state);
-    let resp = request()
-        .method("GET")
-        .path(state.config.observability.metrics_path.as_str())
-        .reply(&filter)
-        .await;
-    assert_eq!(resp.status(), 200);
-    let body = std::str::from_utf8(resp.body()).unwrap();
-    assert!(body.contains("proxy_requests_total"));
-}
-
-/// S1 回归：`auth.enabled = true` 时 `/metrics` 必须过前门 bearer 校验——
-/// 此前 metrics 路由排在 `.or()` 链的 proxy auth 块之前，绕过了前门。
-/// 无 bearer 应被 401，带正确 bearer 应放行 200。
-#[tokio::test]
-async fn metrics_denied_by_front_door_auth_when_enabled() {
-    let cfg = test_config_with_auth(true, "secret-bearer", "");
-    let state = AppState::new(cfg);
-    let filter = build_routes(&state);
-
-    // 无 bearer → 401
-    let resp = request()
-        .method("GET")
-        .path("/metrics")
-        .reply(&filter)
-        .await;
-    assert_eq!(
-        resp.status(),
-        401,
-        "auth.enabled 时 /metrics 无 bearer 必须被拒"
-    );
-
-    // 带正确 bearer → 200
-    let resp = request()
-        .method("GET")
-        .path("/metrics")
-        .header("authorization", "Bearer secret-bearer")
-        .reply(&filter)
-        .await;
-    assert_eq!(resp.status(), 200);
-
-    // 带错误 bearer → 401
-    let resp = request()
-        .method("GET")
-        .path("/metrics")
-        .header("authorization", "Bearer wrong-token")
-        .reply(&filter)
-        .await;
-    assert_eq!(resp.status(), 401);
-}
-
-/// S1：`auth.enabled = false`（默认）时 `/metrics` 仍无需 bearer——不破坏
-/// 开放部署的现状。
-#[tokio::test]
-async fn metrics_open_when_front_door_auth_disabled() {
-    let cfg = test_config_with_auth(false, "secret-bearer", "");
-    let state = AppState::new(cfg);
-    let filter = build_routes(&state);
-    let resp = request()
-        .method("GET")
-        .path("/metrics")
-        .reply(&filter)
-        .await;
-    assert_eq!(resp.status(), 200);
+async fn metrics_is_removed_even_with_auth() {
+    for enabled in [false, true] {
+        let state = AppState::new(test_config_with_auth(enabled, "local-token", ""));
+        let routes = build_routes(&state);
+        let resp = request()
+            .path("/metrics")
+            .header("authorization", "Bearer local-token")
+            .reply(&routes)
+            .await;
+        assert_eq!(resp.status(), 404);
+    }
 }
 
 /// S2 回归：开启前门鉴权却没配 bearer_token，`Config::validate` 必须
@@ -155,20 +96,6 @@ async fn validate_rejects_auth_enabled_with_empty_bearer_token() {
         "错误信息应指明 bearer_token 缺失，实际：{}",
         msg
     );
-}
-
-#[tokio::test]
-async fn metrics_disabled_returns_404() {
-    let mut cfg = test_config();
-    cfg.observability.enable_metrics = false;
-    let state = AppState::new(cfg);
-    let filter = build_routes(&state);
-    let resp = request()
-        .method("GET")
-        .path(state.config.observability.metrics_path.as_str())
-        .reply(&filter)
-        .await;
-    assert_eq!(resp.status(), 404);
 }
 
 #[tokio::test]

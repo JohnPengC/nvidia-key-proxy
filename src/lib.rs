@@ -12,7 +12,7 @@ mod model_health;
 mod protocol;
 pub mod proxy;
 mod quota;
-pub mod routing;
+
 mod runtime;
 
 use std::sync::Arc;
@@ -60,7 +60,7 @@ pub struct AppState {
     pub health_ready: Arc<std::sync::atomic::AtomicBool>,
     /// 最近一次 `count_states` 的活跃 key 计数缓存，供 `/health` 同步读以判断
     /// 池子是否仍有可用 key（S6：0 个活跃 key → 503，让 LB 摘流）。由
-    /// `KeyPool::refresh_metrics` 在每个扫描周期刷新。至多落后一个
+    /// `KeyPool::refresh_readiness` 在每个扫描周期刷新。至多落后一个
     /// `cool_down_task`/健康扫描周期。
     pub active_keys_cached: Arc<std::sync::atomic::AtomicI64>,
 }
@@ -76,14 +76,14 @@ impl AppState {
             keys = config.keys.len(),
             base_url = %config.base_url,
             auth_enabled = config.auth.enabled,
-            request_timeout_seconds = config.request_timeout_seconds,
+            request_timeout_seconds = config.timeout.request_seconds,
             "已加载配置"
         );
 
         let metrics = Arc::new(Metrics::new());
         let active_keys_cached =
             Arc::new(std::sync::atomic::AtomicI64::new(config.keys.len() as i64));
-        let mut key_pool_unwrapped = KeyPool::new(&config, metrics.clone());
+        let mut key_pool_unwrapped = KeyPool::new(&config);
         // S6：挂 `/health` 活跃计数缓存（在包 Arc 之前 mutate，绕开 Arc 不可变借用）。
         key_pool_unwrapped.set_active_keys_cache(active_keys_cached.clone());
         let key_pool = Arc::new(key_pool_unwrapped);
@@ -279,69 +279,11 @@ pub fn build_routes(
             }
         });
 
-    let metrics_path = state.config.observability.metrics_path.clone();
-    let enable_metrics = state.config.observability.enable_metrics;
-    let metrics = state.metrics.clone();
-    // `auth.enabled` 时 `/metrics` 也必须过前门 bearer 校验——它暴露 per-model
-    // 流量、token 数、key 池基数与断路器触发，是可信运维面，不该对任意 client
-    // 开放。`/admin/*` 有它自己的 `admin_token` 独立门（见 `check_admin_token`），
-    // 故不叠加前门。`/health` 始终豁免（见下）。此前 metrics 路由排在 `.or()`
-    // 链中 proxy 的 auth 块之前，绕过了前门——这是 S1 的根因。
-    let front_door_auth = state.config.auth.clone();
-    let front_door_enabled = front_door_auth.enabled;
-    // 预计算期望的 `Bearer <token>` 串（见前门 proxy 路由同样的处理）。
-    let front_door_expected: std::sync::Arc<str> =
-        std::sync::Arc::from(format!("Bearer {}", front_door_auth.bearer_token).as_str());
-    let metrics_route = warp::path::full()
-        .and_then(move |p: warp::path::FullPath| {
-            let metrics_path = metrics_path.clone();
-            async move {
-                if p.as_str() == metrics_path {
-                    Ok(())
-                } else {
-                    Err(warp::reject::not_found())
-                }
-            }
-        })
-        .untuple_one()
-        .and(warp::get())
-        .and(warp::header::headers_cloned())
-        .and_then(move |headers: warp::http::HeaderMap| {
-            let metrics = metrics.clone();
-            let front_door_expected = front_door_expected.clone();
-            async move {
-                // 复用前门 bearer 校验：开启时要求 `Authorization: Bearer <token>`。
-                if front_door_enabled {
-                    match headers.get("authorization").and_then(|v| v.to_str().ok()) {
-                        Some(v)
-                            if constant_time_eq(v.as_bytes(), front_door_expected.as_bytes()) => {}
-                        _ => {
-                            return Err::<_, Rejection>(warp::reject::custom(Unauthorized));
-                        }
-                    }
-                }
-                if !enable_metrics {
-                    return Err::<_, Rejection>(warp::reject::not_found());
-                }
-                // 显式声明 `charset=utf-8`：HTTP/1.1 规定未声明 charset 的
-                // `text/*` 默认按 `iso-8859-1` 解码（RFC 7231 §3.1.1.1），
-                // 这里的 help 文本是中文（UTF-8），不声明就会让严格遵守规约
-                // 的抓取端按 latin1 处理字节，并在后续 GBK/latin1↔UTF-8 转码
-                // 链路里被弄成 mojibake。Prometheus parser 本身能吃 UTF-8。
-                Ok(warp::reply::with_header(
-                    metrics.render(),
-                    "Content-Type",
-                    "text/plain; version=0.0.4; charset=utf-8",
-                ))
-            }
-        });
-
     let admin = admin_api(state.clone());
 
     entry_log
         .and(
-            metrics_route
-                .or(dashboard::routes(state))
+            dashboard::routes(state)
                 .or(live)
                 .or(health_route)
                 .or(admin)

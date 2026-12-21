@@ -20,17 +20,14 @@ def main():
     errors = []
     checked = 0
     sample = tomllib.loads((ROOT / "config.toml.example").read_text(encoding="utf-8"))
-    if sample.get("keys") or sample["auth"]["admin_token"] or sample["auth"]["bearer_token"]:
+    if sample.get("keys") or sample.get("auth", {}).get("admin_token") or sample.get("auth", {}).get("bearer_token"):
         errors.append("Do not put credentials in config.toml.example")
     for doc in DOCS:
         text = doc.read_text(encoding="utf-8")
         for block in re.findall(r"```toml\n(.*?)```", text, re.S):
             fields = tomllib.loads(block)
-            aliases = fields.get("model_aliases", {})
-            if "demo-chat" in aliases and aliases["demo-chat"] not in fields.get("model_fallbacks", {}):
-                errors.append(f"{doc.name}: demo alias has no fallback chain")
-            if aliases and aliases not in (sample["model_aliases"], {"demo-chat": "demo/main"}):
-                errors.append(f"{doc.name}: example model aliases differ from config.toml.example")
+            if {"model_aliases", "model_fallbacks", "scheduled_probe"} & fields.keys():
+                errors.append(f"{doc.name}: obsolete routing example")
         for link in re.findall(r"\]\(([^)\s]+)\)", text):
             url = urlsplit(link)
             if url.scheme in {"http", "https", "mailto"}:

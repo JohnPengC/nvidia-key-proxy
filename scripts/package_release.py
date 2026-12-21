@@ -2,7 +2,6 @@
 """Package only the native executable and explicit public files, then smoke-test the archive."""
 import argparse
 import hashlib
-import json
 import os
 from pathlib import Path
 import shutil
@@ -53,8 +52,7 @@ def main():
         if run("--version") != f"{NAME} {version}":
             raise SystemExit("Executable version mismatch")
         run("--validate")
-        if json.loads(run("--explain-route", "qwen-fast", "--json"))["order"] != ["qwen/qwen4-35b-a3b"]:
-            raise SystemExit("Unexpected sample routing")
+        run("--check-config")
         demo.run(binary=package / exe)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     (output / (archive.name + ".sha256")).write_bytes(f"{digest}  {archive.name}\n".encode())

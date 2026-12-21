@@ -1,5 +1,5 @@
 //! 内置只读面板。静态资源不携带运行数据，数据端点单独鉴权。
-use crate::{check_admin_token, metrics, AdminDisabled, AppState};
+use crate::{check_admin_token, AdminDisabled, AppState};
 use serde_json::json;
 use warp::{http::HeaderMap, Filter, Rejection, Reply};
 
@@ -98,73 +98,14 @@ async fn serve(
 
 async fn snapshot(state: &AppState) -> serde_json::Value {
     let current = state.runtime.current.read().await;
-    let cfg = &current.config;
-    let mut routes = vec![];
-    let mut aliases: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
-    for (name, target) in &cfg.model_aliases {
-        aliases.entry(target).or_default().push(name);
-    }
-    for primary in cfg.model_fallbacks.keys() {
-        aliases.entry(primary).or_default();
-    }
-    let limits = cfg.model_limits().unwrap_or_default();
-    for (target, mut names) in aliases {
-        names.sort_unstable();
-        let remaining = current.proxy.retirement_remaining(target).await;
-        let overrides: std::collections::BTreeMap<_, _> = names
-            .iter()
-            .filter_map(|&name| {
-                cfg.alias_fallback_timeout_seconds
-                    .get(name)
-                    .map(|s| (name, s))
-            })
-            .collect();
-        routes.push(json!({
-            "alias_timeouts":overrides,
-            "model":target,"aliases":names,"fallbacks":cfg.model_fallbacks.get(target).map(Vec::as_slice).unwrap_or_default(),
-            "retired_seconds":remaining,"limit":limits.get(target).copied().unwrap_or_default(),
-        }));
-    }
-    let mut models = std::collections::BTreeMap::new();
-    for model in cfg
-        .model_aliases
-        .values()
-        .chain(cfg.model_fallbacks.keys())
-        .chain(cfg.model_fallbacks.values().flatten())
-        .chain(cfg.model_header_timeout_seconds.keys())
-        .chain(cfg.model_capabilities.keys())
-    {
-        if models.contains_key(model) {
-            continue;
-        }
-        let mut health = state.metrics.models.summary(model);
-        let retired = current.proxy.retirement_remaining(model).await;
-        if retired > 0 {
-            health["state"] = json!("retired");
-        }
-        health["slow_remaining_seconds"] = json!(current.proxy.slow_remaining(model));
-        health["retired_seconds"] = json!(retired);
-        health["header_timeout_seconds"] = json!(cfg.model_header_timeout_seconds.get(model));
-        if let Some(schedule) = &cfg.scheduled_probe {
-            if schedule.models.contains(model) {
-                health["probe_interval_seconds"] = json!(schedule.interval_seconds);
-                health["probe"] = state
-                    .runtime
-                    .probes
-                    .read()
-                    .await
-                    .get(model)
-                    .cloned()
-                    .unwrap_or_default();
-            }
-        }
-        models.insert(model, health);
-    }
+    let models = state.metrics.models.snapshot();
+    let mut pool = state.key_pool.snapshot().await;
+    pool.sort_by_key(|row| row["key"].as_str().unwrap_or_default().to_owned());
     let (active, cooling, disabled, expired) = state.key_pool.count_states().await;
     json!({
         "ready":state.health_checker.is_ready() && active>0,
         "keys":{"active":active,"cooling":cooling,"disabled":disabled,"expired":expired,"in_flight":state.key_pool.in_flight_total().await},
         "config":{"version":current.version,"status":current.status,"changed":current.changed},
-        "models":models,"routes":routes,"stats":metrics::overview(),"history":&*state.runtime.history.read().await,
+        "models":models,"pool":pool,"ongoing":current.proxy.ongoing(),"errors":current.proxy.errors(),"stats":state.metrics.overview(),"history":&*state.runtime.history.read().await,
     })
 }

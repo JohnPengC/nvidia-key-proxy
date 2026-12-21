@@ -45,7 +45,7 @@ function graph() {
     values.forEach((v,i)=>{
       if(v || i===values.length-1) {
         const dot=svg(root,'circle',{cx:x(rows[i+1][0]),cy:y(v),r:3,fill:colors[j]});
-        svg(dot,'title',{},clock(rows[i+1][0])+' '+['请求','错误','切换'][j]+' '+v);
+        svg(dot,'title',{},clock(rows[i+1][0])+' '+['请求','错误','重试'][j]+' '+v);
       }
     });
   });
@@ -71,7 +71,6 @@ function pool(keys){
   });
 }
 let selectedModel='', models={};
-const reasonName={slow_disconnect:'长等待后断连',slow_model:'慢模型暂避',header_timeout:'响应头超时',degraded:'降级',retired:'退役',retired_cache:'退役缓存',circuit_open:'熔断',capacity:'容量不足',gateway_timeout:'上游超时',bad_gateway:'网关错误',upstream_error:'上游错误'};
 function latencyChart(m, latency) {
   const root=$('trend');
   root.replaceChildren();
@@ -110,16 +109,11 @@ function renderDetail(){
   if(!m){$('detail').close();return;}
   set('detailTitle',selectedModel);
   const rate=m.attempts?(100*m.http_ok/m.attempts).toFixed(1)+'%':'—';
-  set('modelSummary','上游尝试 '+fmt(m.attempts)+' 次 · HTTP 成功率 '+rate+' · 最近确认结束 '+(m.last_done?clock(m.last_done):'—'));
+  set('modelSummary','上游尝试 '+fmt(m.attempts)+' 次 · 无响应头 '+fmt(m.attempts-m.headers.count)+' 次 · HTTP 成功率 '+rate+' · 最近确认结束 '+(m.last_done?clock(m.last_done):'—'));
   const grid=$('distribution');
   grid.replaceChildren();
   const latency=ms=>ms==null?'—':ms>=1000?+(ms/1000).toFixed(2)+' s':ms+' ms';
   latencyChart(m,latency);
-  const p=m.probe;
-  const results={ok:'通过',busy:'并发已满',quota_wait:'额度不足',retired_cache:'已退役',no_available_keys:'暂无可用密钥',unexpected_text:'正文不符合预期',timeout:'超时',network_error:'连接失败',unconfirmed:'未确认结束',rate_limited:'限流'};
-  const summary=p ? clock(p.at)+' · '+(results[p.result]||p.result)+' · 响应头 '+latency(p.headers_ms)+' · 正文 '+latency(p.first_text_ms)
-      : m.probe_interval_seconds ? '等待首次采样' : '未开启';
-  set('probeSummary','定时体检 · '+summary);
   const row=values=>values.forEach(value=>{
     const item=document.createElement('span');item.textContent=value;grid.append(item);
   });
@@ -129,11 +123,6 @@ function renderDetail(){
     row([name,fmt(stats.count),latency(stats.p50_ms),latency(stats.p95_ms)]);
   }
   set('streamSummary','流内错误 '+fmt(m.sse.upstream_error||0)+' · 结束未确认 '+fmt(m.sse.unconfirmed||0)+' · 中断 '+fmt(m.sse.interrupted||0));
-  const reasons=Object.entries(m.switches).map(([reason,n])=>(reasonName[reason]||reason)+' '+fmt(n));
-  set('reasons','切换原因 · '+(reasons.join(' / ')||'无切换'));
-  const timeout=m.header_timeout_seconds;
-  const configured=timeout==null?'继承路由设置':timeout?timeout+' 秒':'关闭';
-  set('advice','响应头时限 · '+configured+(m.suggested_header_seconds?'。按 P95 加 20% 估算约 '+m.suggested_header_seconds+' 秒，请为备用模型预留总时限。':'。暂无足够数据给出建议。'));
 }
 $('closeDetail').onclick=()=>$('detail').close();
 function modelButton(name){
@@ -144,45 +133,29 @@ function modelButton(name){
   button.onclick=()=>{selectedModel=name;renderDetail();$('detail').showModal();};
   return button;
 }
-function routes(items) {
-  const rows=$('rows');
-  const headers=[...document.querySelectorAll('th')].map(e=>e.textContent);
-  rows.replaceChildren();
-  $('noRoutes').hidden = !!items.length;
-  set('routeCount','点击模型查看延迟 · '+items.length+' 个主模型 · '+items.filter(m=>m.fallbacks.length).length+' 条备用链');
-  const alerts=[];
-  for(const [name,health] of Object.entries(models)){
-    if(health.slow_remaining_seconds) alerts.push(name+' · 慢模型暂避，'+health.slow_remaining_seconds+' 秒后可重试');
-    if(!['retired','degraded'].includes(health.state))continue;
-    const affected=items.filter(m=>m.model===name||m.fallbacks.includes(name)).flatMap(m=>m.aliases.length?m.aliases:[m.model]);
-    alerts.push(name+(health.state==='retired'?' 已退役，缓存剩余 '+health.retired_seconds+' 秒':' 最近报告降级')+(affected.length?' · 相关路由 '+[...new Set(affected)].join('、'):''));
-  }
-  $('alerts').hidden=!alerts.length;
-  set('alerts',alerts.join('\n'));
-  for(const m of items){
-    const health=models[m.model];
-    const state=health?.slow_remaining_seconds?'暂避 '+health.slow_remaining_seconds+' 秒':({retired:'退役 '+m.retired_seconds+' 秒',degraded:'降级',responding:'有响应'})[health?.state]||'待观察';
-    const tr=rows.insertRow();
-    [m.aliases,m.model,m.fallbacks.join(' → ') || '未配置',m.limit||'不限',state].forEach((value,i)=>{
-      const cell=tr.insertCell();
-      cell.dataset.label=headers[i];
-      const box=document.createElement('div');
-      cell.append(box);
-      if(i===1){box.append(modelButton(m.model));return;}
-      if(i===2 && m.fallbacks.length){
-        m.fallbacks.forEach((name,j)=>{if(j)box.append(' → ');box.append(modelButton(name));});
-        return;
-      }
-      if(i || !value.length) {box.textContent=i?value:'直接调用';return;}
-      for(const name of value){
-        const badge=document.createElement('span');
-        badge.className='tag';
-        const windowSec=m.alias_timeouts?.[name];
-        badge.textContent=name+(windowSec==null?'':windowSec?' · '+windowSec+'s':' · 关闭别名时限');
-        box.append(badge);
-      }
+function table(id,rows){
+  const target=$(id);
+  const titles=[...target.closest('table').querySelectorAll('th')];
+  target.replaceChildren();
+  $(id+'Empty').hidden=rows.length>0;
+  for(const row of rows){
+    const tr=target.insertRow();
+    row.forEach((value,index)=>{
+      const td=tr.insertCell();
+      td.dataset.label=titles[index].textContent;
+      td.append(value);
     });
   }
+}
+function records(data){
+  const stages={selecting:'选择密钥',headers:'等待响应头',first_content:'等待首段内容',streaming:'传输中',backoff:'等待重试'};
+  const states={active:'可用',disabled:'禁用',cooling:'冷却',expired:'过期'};
+  table('recent',data.errors.map(e=>[clock(e.at),e.status,e.model]));
+  table('pending',data.ongoing.map(r=>[r.model,r.key||'—',stages[r.stage]||r.stage,(r.elapsed_ms/1000).toFixed(1)+' s']));
+  table('credentials',data.pool.map(k=>[k.key,states[k.state],fmt(k.attempts),fmt(k.rate_limited),fmt(k.in_flight),k.ready_in_secs==null?'—':k.ready_in_secs+' s']));
+  const ms=v=>v==null?'—':fmt(v)+' ms';
+  table('observed',Object.entries(data.models).filter(([,m])=>m.attempts)
+    .map(([name,m])=>[modelButton(name),fmt(m.attempts),fmt(m.http_ok),fmt(m.attempts-m.headers.count),ms(m.headers.p50_ms),ms(m.text.p50_ms)]));
 }
 function status(text,ok){ set('status',text); $('status').className='pill '+(ok?'ok':'warn'); }
 function notice(text){ $('notice').hidden=!text;set('notice',text||''); }
@@ -198,15 +171,28 @@ function render(data){
   set('rate',s.success+s.errors ? (100*s.success/(s.success+s.errors)).toFixed(1)+'%' : '—');
   set('errors','错误 '+fmt(s.errors)+' 次');
   set('latency',s.avg_seconds===null?'—':s.avg_seconds<1?(s.avg_seconds*1000).toFixed(1)+' ms':s.avg_seconds.toFixed(2)+' s');
-  set('failovers',fmt(s.failovers));
-  set('tokens',fmt(s.tokens)+' tokens');
+  set('concurrency',fmt(data.keys.in_flight));
+  set('firstText','平均首段正文 '+(s.first_text_seconds==null?'—':s.first_text_seconds.toFixed(2)+' s'));
+  set('inputTokens',fmt(s.input_tokens));
+  set('outputTokens',fmt(s.output_tokens));
+  set('tokens',fmt(s.tokens));
+  const count=(...names)=>fmt(names.reduce((sum,name)=>sum+(s.events[name]||0),0));
+  set('limited',count('rate_limited'));
+  set('authCooldown',count('auth_cooldown'));
+  set('waitFailed',count('token_wait_failed'));
+  set('startTimeout',count('model_timeout')+' / '+count('first_content_timeout'));
+  set('idleTimeout',count('idle_timeout'));
+  set('requestTimeout',count('request_timeout'));
+  set('transport',count('connect','timeout','eof','body_read','read_error')+' / '+count('cancelled'));
+  set('invalidReply',count('empty_choices')+' / '+count('stream_start'));
+  set('reloadCounts',count('applied')+' / '+count('invalid','restart_required','unreadable'));
   for(const key of ['completed','upstream_error','unconfirmed','interrupted']){
     set(key,fmt(s.sse[key]));
   }
   historyData=data.history;
   models=data.models;
   if($('detail').open)renderDetail();
-  graph();pool(data.keys);routes(data.routes);
+  graph();pool(data.keys);records(data);
 }
 async function refresh(){
   if(busy)return;

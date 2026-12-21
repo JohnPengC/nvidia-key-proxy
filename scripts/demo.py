@@ -32,21 +32,23 @@ class LocalCatalog(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        self.reply(200, {"object": "list", "data": [{"id": "demo/backup", "object": "model"}]})
+        self.reply(200, {"object": "list", "data": [{"id": "demo/chat", "object": "model"}]})
 
     def do_POST(self):
         req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         model = req.get("model")
         self.server.calls.append(model)
-        if model == "demo/primary":
-            return self.reply(410, {"error": {"message": "Simulated retirement"}})
-        if model != "demo/backup":
-            return self.reply(404, {"error": {"message": "Use my-chat"}})
-        answer = {"role": "assistant", "content": "Hello from the local backup."}
+        self.server.credentials.append(self.headers.get("Authorization"))
+        if len(self.server.calls) == 1:
+            return self.reply(429, {"error": {"message": "Simulated rate limit"}})
+        if model != "demo/chat":
+            return self.reply(404, {"error": {"message": "Use demo/chat"}})
+        answer = {"role": "assistant", "content": "Hello from the local server."}
         if req.get("stream"):
             if "你好" in req["messages"][0].get("content", ""):
                 answer["content"] = "你好"
-            chunk = {"model": model, "choices": [{"index": 0, "delta": answer}]}
+            chunk = {"model": model, "choices": [{"index": 0, "delta": answer}],
+                     "usage": {"prompt_tokens": 12, "completion_tokens": 7}}
             return self.reply(200, f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n",
                               "text/event-stream")
         self.reply(200, {"id": "local", "object": "chat.completion", "model": model,
@@ -66,29 +68,31 @@ def request(port, path="/health", payload=None):
 
 def verify(port, upstream, only_limit):
     path = "/v1/chat/completions"
-    body = {"model": "my-chat", "messages": [{"role": "user", "content": "x" * 1024}]}
+    body = {"model": "demo/chat", "messages": [{"role": "user", "content": "x" * 1024}]}
     status, _, raw = request(port, path, body)
-    if (status != 413 or json.loads(raw)["error"]["code"] != "prompt_tokens_exceeds_ceiling"
-            or upstream.calls):
+    if status != 413 or upstream.calls:
         raise RuntimeError("Expected a local 413 and zero upstream POSTs")
     print("PASS  413 | upstream POSTs = 0")
     if only_limit:
         return
     body["messages"][0]["content"] = "Hello"
     status, headers, raw = request(port, path, body)
-    if (status != 200 or headers.get("X-Proxy-Failover") != "1"
-            or json.loads(raw)["model"] != "demo/backup"
-            or upstream.calls != ["demo/primary", "demo/backup"]):
-        raise RuntimeError("Unexpected model selection")
-    print("PASS  my-chat -> demo/primary (410) -> demo/backup (200)")
+    if (status != 200 or json.loads(raw)["model"] != "demo/chat"
+            or upstream.calls != ["demo/chat"] * 2 or len(set(upstream.credentials)) != 2):
+        raise RuntimeError("Expected same model with another credential")
+    print("PASS  demo/chat | 429 -> second key -> 200")
     status, _, raw = request(port, path, dict(body, stream=True))
-    if status != 200 or b"data: [DONE]" not in raw or upstream.calls[2:] != ["demo/backup"]:
-        raise RuntimeError("SSE or retirement cache check failed")
+    if status != 200 or b"data: [DONE]" not in raw or upstream.calls[2:] != ["demo/chat"]:
+        raise RuntimeError("SSE or key cooldown check failed")
     status, _, raw = request(port, "/dashboard/api")
     stats = json.loads(raw)["stats"] if status == 200 else {}
-    if stats.get("failovers") != 2 or stats.get("sse", {}).get("completed") != 1:
+    if stats.get("retries") != 1 or stats.get("sse", {}).get("completed") != 1:
         raise RuntimeError("Unexpected monitoring data")
-    print("PASS  SSE [DONE] | cached retirement | dashboard")
+    if stats.get("tokens") != 19 or stats.get("events", {}).get("rate_limited") != 1:
+        raise RuntimeError("Unexpected usage or rate limit count")
+    if request(port, "/metrics")[0] != 404:
+        raise RuntimeError("Unexpected metrics endpoint")
+    print("PASS  SSE [DONE] | key cooldown | dashboard")
 
 
 def run(serve=False, port=0, only_limit=False, *, binary=BINARY):
@@ -101,22 +105,18 @@ def run(serve=False, port=0, only_limit=False, *, binary=BINARY):
         (LOOPBACK, 0), LocalCatalog
     ) as upstream:
         upstream.calls = []
+        upstream.credentials = []
         threading.Thread(target=upstream.serve_forever, daemon=True).start()
         config = Path(folder) / "config.toml"
         config.write_text(f"""listen_addr = "127.0.0.1:{port}"
 base_url = "http://127.0.0.1:{upstream.server_port}"
 allow_local_base_url = true
-keys = ["nvapi-local-only"]
-request_max_prompt_tokens = 128
-empty_shell_no_retry_prompt_tokens = 128
-[model_aliases]
-my-chat = "demo/primary"
-[model_fallbacks]
-"demo/primary" = ["demo/backup"]
+keys = ["nvapi-local-first", "nvapi-local-second"]
+request_body_max_bytes = 512
 """, encoding="utf-8")
         env = {k: os.environ[k] for k in ("PATH", "SystemRoot") if k in os.environ}
         env.update(NVIDIA_CONFIG_PATH=str(config), FAILURE_LOG_DISABLE="1", RUST_LOG="error",
-                   NVIDIA_KEYS="nvapi-local-only", NVIDIA_LISTEN_ADDR=f"127.0.0.1:{port}",
+                   NVIDIA_LISTEN_ADDR=f"127.0.0.1:{port}",
                    NVIDIA_BASE_URL=f"http://127.0.0.1:{upstream.server_port}")
         with subprocess.Popen([str(binary)], cwd=folder, env=env) as process:
             try:
@@ -133,19 +133,8 @@ my-chat = "demo/primary"
                     raise RuntimeError("Proxy did not become ready")
                 verify(port, upstream, only_limit)
                 if not only_limit:
-                    preview = subprocess.check_output(
-                        [str(binary), "--explain-route", "my-chat", "--requires", "streaming",
-                         "--prompt-tokens", "10", "--json"], cwd=folder, env=env)
-                    if json.loads(preview)["order"] != ["demo/primary", "demo/backup"]:
-                        raise RuntimeError("Offline routing preview did not match the sample")
-                    report = subprocess.check_output(
-                        [str(binary), "--check-config", "--probe", "--model", "demo/backup",
-                         "--checks", "text,stream", "--max-probe-requests", "2", "--json"],
-                        cwd=folder, env=env)
-                    summary = json.loads(report)
-                    if not summary["complete"] or not summary["ok"] or summary["sent_requests"] != 2:
-                        raise RuntimeError("Unexpected number of simulated probes")
-                    print("PASS  offline route preview | simulated text and stream probes")
+                    for option in ("--check-config", "--check-keys"):
+                        subprocess.run([str(binary), option], cwd=folder, env=env, check=True)
                 if serve:
                     print(f"Local demo: http://127.0.0.1:{port}/dashboard  (Ctrl+C to stop)", flush=True)
                     process.wait()

@@ -11,6 +11,7 @@ struct Bucket {
     qps: f64,
     available: f64,
     last: Instant,
+    blocked_until: Option<Instant>,
 }
 impl Bucket {
     fn new(qps: f64, burst: u32) -> Self {
@@ -19,9 +20,16 @@ impl Bucket {
             available: burst.into(),
             qps,
             last: Instant::now(),
+            blocked_until: None,
         }
     }
     fn wait(&mut self, now: Instant) -> Option<Duration> {
+        if let Some(left) = self
+            .blocked_until
+            .and_then(|until| until.checked_duration_since(now))
+        {
+            return Some(left);
+        }
         self.available = (self.available
             + now.saturating_duration_since(self.last).as_secs_f64() * self.qps)
             .min(self.burst);
@@ -78,6 +86,27 @@ impl Quotas {
                     self.members.insert(key.clone(), i);
                 }
             }
+        }
+    }
+    // Keep the deadline on the group across a key replacement, even if the
+    // request is cancelled while the individual keys are being marked.
+    pub fn cool_group(&mut self, key: &str, delay: Duration) -> Vec<String> {
+        if let Some(&i) = self.members.get(key) {
+            let b = &mut self.groups[i];
+            let now = Instant::now();
+            let until = now
+                .checked_add(delay)
+                .unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 86400));
+            b.blocked_until = Some(b.blocked_until.map_or(until, |old| old.max(until)));
+        }
+        match self.members.get(key) {
+            Some(group) => self
+                .members
+                .iter()
+                .filter(|(_, g)| *g == group)
+                .map(|(k, _)| k.clone())
+                .collect(),
+            None => vec![key.to_owned()],
         }
     }
     pub fn charge(&mut self, key: &str, now: Instant) -> Result<(), Wait> {

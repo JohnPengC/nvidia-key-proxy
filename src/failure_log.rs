@@ -63,7 +63,7 @@ fn spawn_writer_thread() -> WriterHandle {
                         continue;
                     }
                 }
-                crate::metrics::failure_log_dropped().inc();
+                crate::metrics::DROPPED_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let _ = finished.send(());
         })
@@ -73,7 +73,7 @@ fn spawn_writer_thread() -> WriterHandle {
 
 fn enqueue(tx: &std::sync::mpsc::SyncSender<LogEntry>, line: String) {
     if tx.try_send(LogEntry { line }).is_err() {
-        crate::metrics::failure_log_dropped().inc();
+        crate::metrics::DROPPED_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -351,10 +351,13 @@ mod tests {
     #[test]
     fn saturated_log_queue_drops_and_counts_without_overwriting() {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let before = crate::metrics::failure_log_dropped().get();
+        let before = crate::metrics::DROPPED_LOGS.load(std::sync::atomic::Ordering::Relaxed);
         enqueue(&tx, "first".into());
         enqueue(&tx, "second".into());
         assert_eq!(rx.try_recv().unwrap().line, "first");
-        assert_eq!(crate::metrics::failure_log_dropped().get(), before + 1.0);
+        assert_eq!(
+            crate::metrics::DROPPED_LOGS.load(std::sync::atomic::Ordering::Relaxed),
+            before + 1
+        );
     }
 }

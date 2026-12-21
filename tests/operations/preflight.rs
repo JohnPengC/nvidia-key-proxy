@@ -16,40 +16,6 @@ async fn accept_chat(listener: tokio::net::TcpListener) -> tokio::net::TcpStream
 }
 
 #[tokio::test]
-async fn independent_output_cap() {
-    let up = upstream(410).await;
-    let mut c = cfg(&up.uri());
-    c.empty_shell_pre_clamp_max_tokens.insert("main".into(), 64);
-    c.empty_shell_pre_clamp_max_tokens
-        .insert("backup".into(), 256);
-    let state = AppState::new(c);
-    let routes = build_routes(&state);
-    for _ in 0..2 {
-        assert_eq!(
-            chat()
-                .path("/v1/chat/completions?mode=demo")
-                .reply(&routes)
-                .await
-                .status(),
-            200
-        );
-    }
-    let observed: Vec<_> = up
-        .received_requests()
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| {
-            assert_eq!(r.url.query(), Some("mode=demo"));
-            r.body_json::<Value>().unwrap()["max_tokens"]
-                .as_u64()
-                .unwrap()
-        })
-        .collect();
-    assert_eq!(observed, vec![64, 256, 256]);
-}
-
-#[tokio::test]
 async fn key_reload_while_waiting() {
     let up = upstream(200).await;
     let mut c = cfg(&up.uri());
@@ -106,60 +72,6 @@ async fn truncated_429_preserves_cooldown() {
             >= 119
     );
 }
-
-#[tokio::test]
-async fn retired_only_backup_does_not_replace_a_good_primary() {
-    let up = MockServer::start().await;
-    Mock::given(matchers::body_partial_json(json!({"model":"main"})))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_delay(Duration::from_millis(1300))
-                .set_body_json(json!({"choices":[{"message":{"content":"ok"}}]})),
-        )
-        .mount(&up)
-        .await;
-    Mock::given(matchers::body_partial_json(json!({"model":"backup"})))
-        .respond_with(
-            ResponseTemplate::new(410).set_body_json(json!({"error":{"message":"retired"}})),
-        )
-        .mount(&up)
-        .await;
-    let mut c = cfg(&up.uri());
-    c.model_fallbacks
-        .insert("main".into(), vec!["backup".into()]);
-    c.model_fallback_timeout_seconds = 1;
-    c.concurrency_limit_per_model.insert("main".into(), 1);
-    let state = AppState::new(c);
-    let routes = build_routes(&state);
-    // 第一条请求占用并发名额，第二条请求已完成初次选择，仍在排队。
-    let mut first = Box::pin(chat().reply(&routes));
-    assert!(futures_util::poll!(&mut first).is_pending());
-    let mut queued = Box::pin(chat().reply(&routes));
-    assert!(futures_util::poll!(&mut queued).is_pending());
-    assert_eq!(state.key_pool.snapshot().await[0]["in_flight"], 1);
-    let gone = request()
-        .method("POST")
-        .path("/v1/chat/completions")
-        .json(&json!({"model":"backup","messages":[]}))
-        .reply(&routes)
-        .await;
-    assert_eq!(gone.status(), 410);
-    drop(first);
-    for r in [queued.await, chat().reply(&routes).await] {
-        assert_eq!(r.status(), 200);
-        assert_eq!(r.headers()["x-proxy-model"], "main");
-        assert_eq!(r.headers()["x-proxy-failover"], "0");
-    }
-    let calls = up.received_requests().await.unwrap();
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|r| r.body_json::<Value>().unwrap()["model"] == "backup")
-            .count(),
-        1
-    );
-}
-
 #[tokio::test]
 async fn proxy_preserves_query() {
     let up = MockServer::start().await;
@@ -213,85 +125,11 @@ async fn sse_chinese_split_across_three_reads() {
     assert_eq!(r.body().as_ref(), full);
 }
 
-async fn probe_command(up: &MockServer) -> (bool, Value) {
-    let path = std::env::temp_dir().join(format!("dummy-probe-{}.toml", fastrand::u64(..)));
-    std::fs::write(
-        &path,
-        format!(
-            "base_url='{}'\nallow_local_base_url=true\n[model_aliases]\nchat='main'\n",
-            up.uri()
-        ),
-    )
-    .unwrap();
-    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_nvidia-key-proxy"))
-        .env_clear()
-        .env("NVIDIA_CONFIG_PATH", &path)
-        .env("NVIDIA_KEYS", "nvapi-local-only")
-        .args([
-            "--check-config",
-            "--probe",
-            "--checks",
-            "text,stream",
-            "--json",
-        ])
-        .output()
-        .await
-        .unwrap();
-    std::fs::remove_file(path).unwrap();
-    let r = serde_json::from_slice(&out.stdout).unwrap();
-    (out.status.success(), r)
-}
-
-#[tokio::test]
-async fn incomplete_probe_cannot_pass() {
-    let up = MockServer::start().await;
-    Mock::given(matchers::method("GET"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[{"id":"main"}]})))
-        .mount(&up)
-        .await;
-    Mock::given(matchers::method("POST"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("Retry-After", "60")
-                .set_body_json(json!({"choices":[{"message":{"content":"ok"}}]})),
-        )
-        .mount(&up)
-        .await;
-    let (success, r) = probe_command(&up).await;
-    assert!(!success && r["ok"] == false);
-    assert_eq!(r["complete"], false);
-    assert_eq!(r["results"][1]["skipped"], "key_unavailable");
-    assert_eq!(r["sent_requests"], 1);
-}
-
-#[tokio::test]
-async fn catalog_retry_after_before_inference() {
-    let up = MockServer::start().await;
-    Mock::given(matchers::method("GET"))
-        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "60"))
-        .mount(&up)
-        .await;
-    Mock::given(matchers::method("POST"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"choices":[{"message":{"content":"ok"}}]})),
-        )
-        .mount(&up)
-        .await;
-    let (success, r) = probe_command(&up).await;
-    assert!(!success);
-    assert_eq!(r["results"][0]["skipped"], "catalog_rate_limited");
-    assert_eq!(up.received_requests().await.unwrap().len(), 1);
-    assert_eq!(r["sent_requests"], 0);
-}
-
 #[tokio::test]
 async fn stalled_large_nonstream_releases_slot() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut c = cfg(&format!("http://{}", listener.local_addr().unwrap()));
-    c.request_timeout_seconds = 1;
-    c.concurrency_limit_per_model.insert("main".into(), 1);
-    c.concurrency_queue_timeout_ms = 100;
+    c.timeout.request_seconds = 1;
     let state = AppState::new(c);
     let routes = build_routes(&state);
     let server = tokio::spawn(async move {
@@ -320,51 +158,4 @@ async fn stalled_large_nonstream_releases_slot() {
     assert_eq!(state.key_pool.snapshot().await[0]["in_flight"], 0);
     proxy.abort();
     server.abort();
-}
-
-#[tokio::test]
-async fn skip_open_backup_and_keep_next_eligible_target() {
-    let up = MockServer::start().await;
-    for (name, code) in [("main", 410), ("backup", 504), ("third", 200)] {
-        Mock::given(matchers::body_partial_json(json!({"model":name})))
-            .respond_with(ResponseTemplate::new(code).set_body_json(json!({"model":name})))
-            .mount(&up)
-            .await;
-    }
-    let mut c = cfg(&up.uri());
-    c.circuit_breaker_threshold = 1;
-    let state = AppState::new(c);
-    let routes = build_routes(&state);
-    let warmup = request()
-        .method("POST")
-        .path("/v1/chat/completions")
-        .json(&json!({"model":"backup","messages":[]}))
-        .reply(&routes)
-        .await;
-    assert_eq!(warmup.status(), 504);
-    let r = chat().reply(&routes).await;
-    assert_eq!(r.status(), 200);
-    assert_eq!(r.headers()["x-proxy-model"], "third");
-    assert_eq!(r.headers()["x-proxy-failover"], "1");
-    assert_eq!(up.received_requests().await.unwrap().len(), 3);
-}
-
-#[tokio::test]
-async fn catalog_wait_on_success_also_pauses_probes() {
-    let up = MockServer::start().await;
-    Mock::given(matchers::method("GET"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("retry-after", "30")
-                .set_body_json(json!({"data":[{"id":"main"}]})),
-        )
-        .mount(&up)
-        .await;
-    let (success, report) = probe_command(&up).await;
-    assert!(!success);
-    assert_eq!(report["catalog_models"], 1);
-    assert_eq!(report["sent_requests"], 0);
-    assert_eq!(report["complete"], false);
-    assert_eq!(report["results"][1]["skipped"], "catalog_retry_after");
-    assert_eq!(up.received_requests().await.unwrap().len(), 1);
 }

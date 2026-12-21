@@ -22,7 +22,7 @@
     <article><div>累计请求 <span>HTTP</span></div><strong id="requests">—</strong><small id="retry">含转发前校验</small></article>
     <article><div>HTTP 成功率 <span>2xx</span></div><strong id="rate">—</strong><small id="errors">按已返回的请求计算</small></article>
     <article><div>平均响应耗时 <span>SEC</span></div><strong id="latency">—</strong><small>截至响应头交付</small></article>
-    <article><div>模型切换 <span>FAILOVER</span></div><strong id="failovers">—</strong><small id="tokens">累计 token 用量</small></article>
+    <article><div>当前并发 <span>IN FLIGHT</span></div><strong id="concurrency">—</strong><small id="firstText">平均首段正文耗时</small></article>
   </section>
   <section class="streams" aria-label="SSE 结束统计">
     <h2>流式回答</h2>
@@ -34,8 +34,8 @@
   <div class="panels">
     <section class="chart">
       <div class="bar"><h2>请求趋势</h2><div id="ranges" role="group" aria-label="时间范围"><button data-min="1">1 分钟</button><button data-min="5" aria-pressed="true">5 分钟</button><button data-min="10">10 分钟</button></div></div>
-      <div class="legend"><i></i>请求 <i></i>错误 <i></i>切换 <span>每 5 秒</span></div>
-      <div id="plot"><svg id="graph" role="img" aria-label="每五秒的请求、错误和切换次数"></svg><span id="empty">等待采样</span></div>
+      <div class="legend"><i></i>请求 <i></i>错误 <i></i>重试 <span>每 5 秒</span></div>
+      <div id="plot"><svg id="graph" role="img" aria-label="每五秒的请求、错误和重试次数"></svg><span id="empty">等待采样</span></div>
     </section>
     <section class="pool"><div class="bar"><h2>密钥池</h2><span class="muted" id="busy">—</span></div>
       <div class="poolBody">
@@ -44,11 +44,47 @@
       </div>
     </section>
   </div>
-  <section class="routing">
-    <div class="bar"><h2>模型路由</h2><span class="muted" id="routeCount"></span></div>
-    <p id="alerts" role="status" hidden></p>
-    <table><thead><tr><th>客户端别名</th><th>主模型</th><th>备用顺序</th><th>并发上限</th><th>主模型状态</th></tr></thead><tbody id="rows"></tbody></table>
-    <p id="noRoutes" hidden>暂无自定义路由</p>
+  <section class="diagnostics" aria-label="启动以来累计统计">
+    <div><h2>Token 用量</h2><dl>
+      <dt>输入</dt><dd id="inputTokens"></dd>
+      <dt>输出</dt><dd id="outputTokens"></dd>
+      <dt>上游上报总量</dt><dd id="tokens"></dd>
+    </dl></div>
+    <div><h2>密钥调度</h2><dl>
+      <dt>上游限频 429</dt><dd id="limited"></dd>
+      <dt>鉴权冷却 403</dt><dd id="authCooldown"></dd>
+      <dt>等待密钥失败</dt><dd id="waitFailed"></dd>
+    </dl></div>
+    <div><h2>超时阶段</h2><dl>
+      <dt>响应头 / 首段内容</dt><dd id="startTimeout"></dd>
+      <dt>流空闲</dt><dd id="idleTimeout"></dd>
+      <dt>请求总时限</dt><dd id="requestTimeout"></dd>
+    </dl></div>
+    <div><h2>传输与配置</h2><dl>
+      <dt>网络错误 / 取消</dt><dd id="transport"></dd>
+      <dt>空响应 / 流启动失败</dt><dd id="invalidReply"></dd>
+      <dt>重载成功 / 未生效</dt><dd id="reloadCounts"></dd>
+    </dl></div>
+  </section>
+  <section class="records">
+    <div class="bar"><h2>进行中的请求</h2><span class="muted">实时采样 · 最多显示 100 条</span></div>
+    <table><thead><tr><th>模型</th><th>密钥</th><th>阶段</th><th>已用时间</th></tr></thead><tbody id="pending"></tbody></table>
+    <p class="placeholder" id="pendingEmpty">暂无数据</p>
+  </section>
+  <section class="records">
+    <div class="bar"><h2>密钥状态</h2><span class="muted">仅展示脱敏标识</span></div>
+    <table><thead><tr><th>密钥</th><th>状态</th><th>上游尝试</th><th>限频次数</th><th>并发</th><th>剩余冷却</th></tr></thead><tbody id="credentials"></tbody></table>
+    <p class="placeholder" id="credentialsEmpty">暂无数据</p>
+  </section>
+  <section class="records">
+    <div class="bar"><h2>模型调用统计</h2><span class="muted">近 10 分钟 · 点击模型查看延迟</span></div>
+    <table><thead><tr><th>模型</th><th>上游尝试</th><th>HTTP成功</th><th>无响应头</th><th>响应头P50</th><th>正文P50</th></tr></thead><tbody id="observed"></tbody></table>
+    <p class="placeholder" id="observedEmpty">暂无数据</p>
+  </section>
+  <section class="records">
+    <div class="bar"><h2>最近异常</h2><span class="muted">最多 12 次 · 包含重试前的错误</span></div>
+    <table><thead><tr><th>时间</th><th>状态码</th><th>模型</th></tr></thead><tbody id="recent"></tbody></table>
+    <p class="placeholder" id="recentEmpty">暂无异常</p>
   </section>
   <dialog id="detail" aria-labelledby="detailTitle">
     <div class="bar"><span class="kicker">最近 10 分钟 · 模型观测</span><button id="closeDetail">关闭</button></div>
@@ -58,9 +94,6 @@
     <svg id="trend" viewBox="0 0 400 120" role="img" aria-label="近十分钟的响应头和首段正文延迟"></svg>
     <div class="distribution" id="distribution"></div>
     <p id="streamSummary"></p>
-    <p id="reasons"></p>
-    <p id="probeSummary"></p>
-    <p id="advice"></p>
     <small>延迟为分桶上界。单项不足 20 条时隐藏 P95。重启后清空。</small>
   </dialog>
   <footer class="bar"><span>累计指标自进程启动时开始统计</span><span id="sampling">每 5 秒更新</span></footer>

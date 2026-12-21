@@ -1,12 +1,10 @@
 //! 请求只在入口取一次代理快照。配置监视与历史采样不持有跨请求的锁。
-use crate::{metrics, AppState, Config, Proxy};
+use crate::{AppState, Config, Proxy};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
 
 pub(crate) struct Runtime {
     pub current: RwLock<Current>,
-    pub probe_changed: tokio::sync::watch::Sender<()>,
-    pub probes: RwLock<std::collections::HashMap<String, serde_json::Value>>,
     pub history: RwLock<VecDeque<[u64; 4]>>,
 }
 pub(crate) struct Current {
@@ -19,8 +17,6 @@ pub(crate) struct Current {
 impl Runtime {
     pub fn new(config: &Config, proxy: Proxy) -> Self {
         Self {
-            probe_changed: tokio::sync::watch::channel(()).0,
-            probes: Default::default(),
             current: RwLock::new(Current {
                 config: config.clone(),
                 proxy: Arc::new(proxy),
@@ -37,49 +33,16 @@ impl Runtime {
 }
 
 fn compatible(old: &Config, next: &Config) -> bool {
+    if old.timeout.connect_seconds != next.timeout.connect_seconds {
+        return false;
+    }
     let mut allowed = old.clone();
     macro_rules! hot {
         ($($field:ident),+ $(,)?) => {
             $(allowed.$field.clone_from(&next.$field);)+
         };
     }
-    hot!(
-        keys,
-        model_aliases,
-        model_fallbacks,
-        model_capabilities,
-        model_fallback_timeout_seconds,
-        model_header_timeout_seconds,
-        alias_fallback_timeout_seconds,
-        slow_model,
-        scheduled_probe,
-        retry,
-        request_timeout_seconds,
-        request_timeout_streaming_seconds,
-        concurrency_limit_per_model,
-        concurrency_queue_timeout_ms,
-        retry_jitter_ms,
-        retry_on_500,
-        retry_on_503,
-        probe_before_503_retry,
-        empty_shell_pre_clamp_max_tokens,
-        empty_shell_no_retry_prompt_tokens,
-        empty_shell_retry_attempts,
-        retry_on_empty_shell,
-        empty_shell_retry_max_tokens,
-        empty_shell_probe_before_retry,
-        empty_shell_retry_backoff_base_ms,
-        empty_shell_retry_backoff_max_ms,
-        request_max_prompt_tokens,
-        request_max_prompt_tokens_per_model,
-        max_tokens_max,
-        inject_stream_usage,
-        synthesize_empty_choices,
-        est_image_token_cost,
-        est_audio_token_per_kb,
-        est_audio_token_cap,
-        est_unknown_part_token_cap
-    );
+    hot!(keys, retry, timeout, retry_jitter_ms, inject_stream_usage);
     allowed.rate_limiter.token_wait_ms = next.rate_limiter.token_wait_ms;
     allowed == *next
 }
@@ -87,7 +50,7 @@ fn compatible(old: &Config, next: &Config) -> bool {
 impl AppState {
     async fn rejected(&self, reason: &'static str) {
         self.runtime.current.write().await.status = reason;
-        metrics::record_reload(reason);
+        self.metrics.event(reason);
         tracing::warn!(reason, "配置更新未应用，沿用上一版");
     }
 
@@ -109,16 +72,12 @@ impl AppState {
         if cur.config.keys != next.keys {
             self.key_pool.reconcile(&next.keys).await;
         }
-        if cur.config.scheduled_probe != next.scheduled_probe || cur.config.keys != next.keys {
-            self.runtime.probe_changed.send_replace(());
-            self.runtime.probes.write().await.clear();
-        }
         let proxy = cur.proxy.reconfigured(&next);
         cur.config = next;
         cur.proxy = Arc::new(proxy);
         cur.version += 1;
         cur.changed = time::OffsetDateTime::now_utc().unix_timestamp();
-        metrics::record_reload("applied");
+        self.metrics.event("applied");
         tracing::info!(version = cur.version, "配置更新已应用");
         Ok(())
     }
@@ -141,7 +100,7 @@ impl AppState {
                 if history.len() == 121 {
                     history.pop_front();
                 }
-                history.push_back(metrics::sample());
+                history.push_back(self.metrics.sample());
             }
             tick = (tick + 1) % 5;
             let input = tokio::fs::read_to_string(&path).await.map_err(|e| e.kind());
