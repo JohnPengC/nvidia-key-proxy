@@ -404,7 +404,7 @@ impl KeyPool {
         if let Some(handle) = &best {
             if handle
                 .in_flight
-                .fetch_update(
+                .try_update(
                     std::sync::atomic::Ordering::AcqRel,
                     std::sync::atomic::Ordering::Acquire,
                     |n| {
