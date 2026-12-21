@@ -93,6 +93,8 @@ static NEXT_HANDLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// 指向某个 key 状态的公开句柄（可低成本克隆）。
 #[derive(Debug, Clone)]
 pub struct KeyStateHandle {
+    // 每次新增密钥都有独立的撤销信号，删除后再添加也不能复用旧句柄。
+    revoked: tokio::sync::watch::Sender<bool>,
     pub(crate) inner: Arc<RwLock<InnerKeyState>>,
     /// 稳定身份标识；见 `identity()`。
     id: u64,
@@ -261,6 +263,10 @@ impl KeyStateHandle {
         self.try_consume_for("", timeout_ms, None).await.is_ok()
     }
 
+    pub(crate) fn revoked(&self) -> bool {
+        *self.revoked.borrow()
+    }
+
     pub(crate) async fn try_consume_for(
         &self,
         model: &str,
@@ -271,17 +277,28 @@ impl KeyStateHandle {
         loop {
             let wait = {
                 let state = self.inner.read().await;
-                if !state.available_for(model) {
+                if self.revoked() || !state.available_for(model) {
                     return Err(Wait::Key(Duration::ZERO));
                 }
                 state
                     .bucket
-                    .consume_checked(1., quotas.map(|q| (q, state.key.as_str())))
+                    .consume_checked(
+                        1.,
+                        quotas.map(|q| (q, state.key.as_str())),
+                        Some(&self.revoked),
+                    )
                     .await
             };
             let Err(reason) = wait else { return Ok(()) };
-            if !wait_for_refill(reason.duration(), deadline).await {
-                return Err(reason);
+            let mut removed = self.revoked.subscribe();
+            if *removed.borrow_and_update() {
+                return Err(Wait::Key(Duration::ZERO));
+            }
+            tokio::select! {
+                _ = removed.changed() => return Err(Wait::Key(Duration::ZERO)),
+                ready = wait_for_refill(reason.duration(), deadline) => {
+                    if !ready { return Err(reason); }
+                }
             }
         }
     }
@@ -402,7 +419,7 @@ impl TokenBucket {
     }
 
     async fn consume_or_wait(&self, tokens: f64) -> Result<(), Duration> {
-        self.consume_checked(tokens, None)
+        self.consume_checked(tokens, None, None)
             .await
             .map_err(Wait::duration)
     }
@@ -410,6 +427,7 @@ impl TokenBucket {
         &self,
         tokens: f64,
         shared: Option<(&std::sync::Mutex<Quotas>, &str)>,
+        revoked: Option<&tokio::sync::watch::Sender<bool>>,
     ) -> Result<(), Wait> {
         if tokens <= 0.0 {
             return Ok(());
@@ -423,6 +441,11 @@ impl TokenBucket {
             self.refill_locked(toks, last);
         }
         if st.0 >= tokens {
+            // 持有读锁至扣费结束，删除方在更新分组绑定前撤销句柄。
+            let membership = revoked.map(|signal| signal.borrow());
+            if membership.as_deref() == Some(&true) {
+                return Err(Wait::Key(Duration::ZERO));
+            }
             // 不跨 await，单钥检查、共享桶扣费、单钥扣费作为一次入场。
             if let Some((quotas, key)) = shared {
                 quotas.lock().unwrap().charge(key, Instant::now())?;
@@ -525,6 +548,7 @@ fn make_handle(config: &Config, key_str: &str) -> KeyStateHandle {
     };
     let bucket = TokenBucket::new(burst_cap, refill);
     KeyStateHandle {
+        revoked: tokio::sync::watch::Sender::new(false),
         inner: Arc::new(RwLock::new(InnerKeyState {
             key: Arc::new(key_str.to_string()),
             state: KeyState::Active,
@@ -931,10 +955,16 @@ impl KeyPool {
     pub(crate) async fn reconcile(&self, keys: &[String]) {
         let wanted: std::collections::HashSet<_> = keys.iter().collect();
         let mut pool = self.inner.write().await;
+        pool.retain(|key, handle| {
+            let keep = wanted.contains(key);
+            if !keep {
+                handle.revoked.send_replace(true);
+            }
+            keep
+        });
         if let Some(q) = &self.quotas {
             q.lock().unwrap().bind(&self.config, keys);
         }
-        pool.retain(|key, _| wanted.contains(key));
         for key in keys {
             pool.entry(key.clone())
                 .or_insert_with(|| make_handle(&self.config, key));
@@ -1192,13 +1222,14 @@ impl KeyPool {
     /// 选中它。
     pub async fn remove_key(&self, key_str: &str) -> bool {
         let mut write_guard = self.inner.write().await;
-        let removed = write_guard.remove(key_str).is_some();
+        let Some(handle) = write_guard.remove(key_str) else {
+            return false;
+        };
+        handle.revoked.send_replace(true);
         drop(write_guard);
-        if removed {
-            info!(key = %mask_key(key_str), "运行时从池中移除 key");
-            self.refresh_metrics().await;
-        }
-        removed
+        info!(key = %mask_key(key_str), "运行时从池中移除 key");
+        self.refresh_metrics().await;
+        true
     }
 
     /// 为 admin `/admin/keys` 端点 / 可观测性快照所有 key 的当前状态。
@@ -1346,85 +1377,27 @@ impl KeyPool {
 }
 
 #[cfg(test)]
+fn test_pool(keys: &[&str], qps: f64, burst: u64) -> KeyPool {
+    let mut cfg = crate::config::test_defaults();
+    cfg.keys = keys.iter().map(|s| s.to_string()).collect();
+    cfg.rate_limiter.qps_per_key = qps;
+    cfg.rate_limiter.burst = burst;
+    cfg.rate_limiter.token_wait_ms = 0;
+    cfg.cooldown.base_seconds = 1;
+    cfg.cooldown.max_seconds = 2;
+    cfg.health_check.interval_seconds = 1;
+    cfg.health_check.timeout_seconds = 1;
+    cfg.observability.enable_metrics = false;
+    cfg.request_timeout_seconds = 0;
+    KeyPool::new(&cfg, Arc::new(Metrics::new()))
+}
+
+#[cfg(test)]
 mod retry_state_machine_tests {
     use super::*;
-    use crate::config::{
-        default_empty_shell_pre_clamp_max_tokens, default_request_max_prompt_tokens, AuthConfig,
-        CooldownConfig, HealthCheckConfig, ObservabilityConfig, RateLimiterConfig,
-    };
 
     fn build_pool(keys: &[&str]) -> KeyPool {
-        let cfg = Config {
-            listen_addr: "0.0.0.0:8888".to_string(),
-            base_url: "https://example.test".to_string(),
-            keys: keys.iter().map(|s| s.to_string()).collect(),
-            rate_limiter: RateLimiterConfig {
-                qps_per_key: 100.0,
-                burst: 100,
-                token_wait_ms: 0,
-                ..Default::default()
-            },
-            cooldown: CooldownConfig {
-                base_seconds: 1,
-                max_seconds: 2,
-                scan_interval_seconds: 5,
-            },
-            health_check: HealthCheckConfig {
-                interval_seconds: 1,
-                timeout_seconds: 1,
-                max_consecutive_failures: 3,
-            },
-            observability: ObservabilityConfig {
-                enable_metrics: false,
-                metrics_path: "/metrics".to_string(),
-                log_level: "info".to_string(),
-            },
-            request_timeout_seconds: 0,
-            request_timeout_streaming_seconds: 0,
-            retry: crate::config::RetryConfig::default(),
-            model_aliases: std::collections::HashMap::new(),
-            model_fallbacks: Default::default(),
-            model_capabilities: Default::default(),
-            model_fallback_timeout_seconds: 0,
-            model_header_timeout_seconds: Default::default(),
-            alias_fallback_timeout_seconds: Default::default(),
-            slow_model: None,
-            scheduled_probe: None,
-            allow_local_base_url: false,
-            auth: AuthConfig::default(),
-            inject_stream_usage: true,
-            synthesize_empty_choices: true,
-            retry_on_empty_shell: true,
-            empty_shell_retry_max_tokens: 8192,
-            empty_shell_retry_attempts: 2,
-            empty_shell_probe_before_retry: true,
-            empty_shell_retry_backoff_base_ms: 500,
-            empty_shell_retry_backoff_max_ms: 5000,
-            empty_shell_pre_clamp_max_tokens: default_empty_shell_pre_clamp_max_tokens(),
-            empty_shell_no_retry_prompt_tokens: 90000,
-            request_max_prompt_tokens: default_request_max_prompt_tokens(),
-            request_max_prompt_tokens_per_model: std::collections::HashMap::new(),
-            est_image_token_cost: 1500,
-            est_audio_token_per_kb: 16,
-            est_audio_token_cap: 10000,
-            est_unknown_part_token_cap: 2000,
-            circuit_breaker_threshold: 3,
-            circuit_breaker_per_model: true,
-            retry_on_503: true,
-            probe_before_503_retry: true,
-            retry_on_500: true,
-            max_tokens_max: 100_000,
-            concurrency_limit_per_model: std::collections::HashMap::new(),
-            concurrency_queue_timeout_ms: 5000,
-            upstream_connect_timeout_secs: 5,
-            upstream_pool_idle_timeout_secs: 90,
-            retry_jitter_ms: 100,
-            network_breaker_threshold: crate::config::default_network_breaker_threshold(),
-            network_breaker_window_secs: crate::config::default_network_breaker_window_secs(),
-            request_body_max_bytes: crate::config::default_request_body_max_bytes(),
-        };
-        let metrics = Arc::new(Metrics::new());
-        KeyPool::new(&cfg, metrics)
+        test_pool(keys, 100.0, 100)
     }
 
     #[tokio::test]
@@ -1665,83 +1638,9 @@ mod mask_key_tests {
 #[cfg(test)]
 mod score_selection_tests {
     use super::*;
-    use crate::config::{
-        default_empty_shell_pre_clamp_max_tokens, default_request_max_prompt_tokens, AuthConfig,
-        CooldownConfig, HealthCheckConfig, ObservabilityConfig, RateLimiterConfig,
-    };
 
     fn build_pool_with_keys(keys: &[&str], qps: f64, burst: u64) -> KeyPool {
-        let cfg = Config {
-            listen_addr: "0.0.0.0:8888".to_string(),
-            base_url: "https://example.test".to_string(),
-            keys: keys.iter().map(|s| s.to_string()).collect(),
-            rate_limiter: RateLimiterConfig {
-                qps_per_key: qps,
-                burst,
-                token_wait_ms: 0,
-                ..Default::default()
-            },
-            cooldown: CooldownConfig {
-                base_seconds: 1,
-                max_seconds: 2,
-                scan_interval_seconds: 5,
-            },
-            health_check: HealthCheckConfig {
-                interval_seconds: 1,
-                timeout_seconds: 1,
-                max_consecutive_failures: 3,
-            },
-            observability: ObservabilityConfig {
-                enable_metrics: false,
-                metrics_path: "/metrics".to_string(),
-                log_level: "info".to_string(),
-            },
-            request_timeout_seconds: 0,
-            request_timeout_streaming_seconds: 0,
-            retry: crate::config::RetryConfig::default(),
-            model_aliases: std::collections::HashMap::new(),
-            model_fallbacks: Default::default(),
-            model_capabilities: Default::default(),
-            model_fallback_timeout_seconds: 0,
-            model_header_timeout_seconds: Default::default(),
-            alias_fallback_timeout_seconds: Default::default(),
-            slow_model: None,
-            scheduled_probe: None,
-            allow_local_base_url: false,
-            auth: AuthConfig::default(),
-            inject_stream_usage: true,
-            synthesize_empty_choices: true,
-            retry_on_empty_shell: true,
-            empty_shell_retry_max_tokens: 8192,
-            empty_shell_retry_attempts: 2,
-            empty_shell_probe_before_retry: true,
-            empty_shell_retry_backoff_base_ms: 500,
-            empty_shell_retry_backoff_max_ms: 5000,
-            empty_shell_pre_clamp_max_tokens: default_empty_shell_pre_clamp_max_tokens(),
-            empty_shell_no_retry_prompt_tokens: 90000,
-            request_max_prompt_tokens: default_request_max_prompt_tokens(),
-            request_max_prompt_tokens_per_model: std::collections::HashMap::new(),
-            est_image_token_cost: 1500,
-            est_audio_token_per_kb: 16,
-            est_audio_token_cap: 10000,
-            est_unknown_part_token_cap: 2000,
-            circuit_breaker_threshold: 3,
-            circuit_breaker_per_model: true,
-            retry_on_503: true,
-            probe_before_503_retry: true,
-            retry_on_500: true,
-            max_tokens_max: 100_000,
-            concurrency_limit_per_model: std::collections::HashMap::new(),
-            concurrency_queue_timeout_ms: 5000,
-            upstream_connect_timeout_secs: 5,
-            upstream_pool_idle_timeout_secs: 90,
-            retry_jitter_ms: 100,
-            network_breaker_threshold: crate::config::default_network_breaker_threshold(),
-            network_breaker_window_secs: crate::config::default_network_breaker_window_secs(),
-            request_body_max_bytes: crate::config::default_request_body_max_bytes(),
-        };
-        let metrics = Arc::new(Metrics::new());
-        KeyPool::new(&cfg, metrics)
+        test_pool(keys, qps, burst)
     }
 
     #[tokio::test]
@@ -2105,82 +2004,30 @@ mod score_selection_tests {
 #[cfg(test)]
 mod runtime_key_tests {
     use super::*;
-    use crate::config::{
-        default_empty_shell_pre_clamp_max_tokens, default_request_max_prompt_tokens, AuthConfig,
-        CooldownConfig, HealthCheckConfig, ObservabilityConfig, RateLimiterConfig,
-    };
 
     fn pool(keys: &[&str]) -> KeyPool {
-        let cfg = Config {
-            listen_addr: "0.0.0.0:8888".to_string(),
-            base_url: "https://example.test".to_string(),
-            keys: keys.iter().map(|s| s.to_string()).collect(),
-            rate_limiter: RateLimiterConfig {
-                qps_per_key: 100.0,
-                burst: 100,
-                token_wait_ms: 0,
-                ..Default::default()
-            },
-            cooldown: CooldownConfig {
-                base_seconds: 1,
-                max_seconds: 2,
-                scan_interval_seconds: 5,
-            },
-            health_check: HealthCheckConfig {
-                interval_seconds: 1,
-                timeout_seconds: 1,
-                max_consecutive_failures: 3,
-            },
-            observability: ObservabilityConfig {
-                enable_metrics: false,
-                metrics_path: "/metrics".to_string(),
-                log_level: "info".to_string(),
-            },
-            request_timeout_seconds: 0,
-            request_timeout_streaming_seconds: 0,
-            retry: crate::config::RetryConfig::default(),
-            model_aliases: std::collections::HashMap::new(),
-            model_fallbacks: Default::default(),
-            model_capabilities: Default::default(),
-            model_fallback_timeout_seconds: 0,
-            model_header_timeout_seconds: Default::default(),
-            alias_fallback_timeout_seconds: Default::default(),
-            slow_model: None,
-            scheduled_probe: None,
-            allow_local_base_url: false,
-            auth: AuthConfig::default(),
-            inject_stream_usage: true,
-            synthesize_empty_choices: true,
-            retry_on_empty_shell: true,
-            empty_shell_retry_max_tokens: 8192,
-            empty_shell_retry_attempts: 2,
-            empty_shell_probe_before_retry: true,
-            empty_shell_retry_backoff_base_ms: 500,
-            empty_shell_retry_backoff_max_ms: 5000,
-            empty_shell_pre_clamp_max_tokens: default_empty_shell_pre_clamp_max_tokens(),
-            empty_shell_no_retry_prompt_tokens: 90000,
-            request_max_prompt_tokens: default_request_max_prompt_tokens(),
-            request_max_prompt_tokens_per_model: std::collections::HashMap::new(),
-            est_image_token_cost: 1500,
-            est_audio_token_per_kb: 16,
-            est_audio_token_cap: 10000,
-            est_unknown_part_token_cap: 2000,
-            circuit_breaker_threshold: 3,
-            circuit_breaker_per_model: true,
-            retry_on_503: true,
-            probe_before_503_retry: true,
-            retry_on_500: true,
-            max_tokens_max: 100_000,
-            concurrency_limit_per_model: std::collections::HashMap::new(),
-            concurrency_queue_timeout_ms: 5000,
-            upstream_connect_timeout_secs: 5,
-            upstream_pool_idle_timeout_secs: 90,
-            retry_jitter_ms: 100,
-            network_breaker_threshold: crate::config::default_network_breaker_threshold(),
-            network_breaker_window_secs: crate::config::default_network_breaker_window_secs(),
-            request_body_max_bytes: crate::config::default_request_body_max_bytes(),
-        };
-        KeyPool::new(&cfg, Arc::new(Metrics::new()))
+        test_pool(keys, 100.0, 100)
+    }
+
+    #[tokio::test]
+    async fn removing_then_readding_does_not_revive_old_waiters() {
+        let key = "nvapi-local-rotated";
+        let pool = test_pool(&[key], 0.01, 1);
+        let old = pool.acquire().await.unwrap();
+        assert!(old.try_consume_token(0).await);
+        let mut waiting = Box::pin(old.try_consume_token(30_000));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert!(pool.remove_key(key).await);
+        assert!(pool.add_key(key.to_string()).await);
+        assert!(!tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap());
+        assert!(!old.try_consume_token(0).await);
+        let new = pool.acquire().await.unwrap();
+        assert_ne!(new.identity(), old.identity());
+        assert!(new.try_consume_token(0).await);
+        new.dec_in_flight();
+        old.dec_in_flight();
     }
 
     #[tokio::test]

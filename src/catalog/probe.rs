@@ -52,7 +52,7 @@ fn request(model: &str, check: &str) -> Value {
 
 #[derive(Default)]
 struct Stream {
-    partial: Vec<u8>,
+    lines: crate::protocol::Lines,
     done: bool,
     error: bool,
     text: String,
@@ -75,13 +75,15 @@ fn usage(v: &Value) -> Value {
 
 impl Stream {
     fn feed(&mut self, bytes: &[u8], ms: u64) {
-        for part in bytes.split_inclusive(|b| *b == b'\n') {
-            self.partial.extend_from_slice(part);
-            if part.ends_with(b"\n") {
-                let line = std::mem::take(&mut self.partial);
-                self.line(&String::from_utf8_lossy(&line), ms);
+        let mut lines = std::mem::take(&mut self.lines);
+        lines.feed(bytes, |line, complete| {
+            if complete {
+                if let Ok(text) = std::str::from_utf8(line) {
+                    self.line(text, ms);
+                }
             }
-        }
+        });
+        self.lines = lines;
     }
     fn line(&mut self, line: &str, ms: u64) {
         match frame(line) {

@@ -11,6 +11,7 @@ use crate::routing::Requirements;
 pub(super) struct Request<'a> {
     pub method: &'a warp::http::Method,
     pub url: &'a str,
+    pub query: &'a str,
     pub headers: &'a warp::http::HeaderMap,
     pub body: Bytes,
     pub streaming: bool,
@@ -46,6 +47,32 @@ pub(super) fn failure(
 }
 
 impl Proxy {
+    /// 只在序列化目标请求时应用该模型的上限。保留原始预算给下一候选，
+    /// 同时避免为了主请求复制整段对话。
+    pub(super) fn encode_target(
+        &self,
+        json: &mut Option<serde_json::Value>,
+        raw: Bytes,
+    ) -> (Bytes, String) {
+        let Some(body) = json.as_mut() else {
+            return (raw, body_summary(json));
+        };
+        let cap = body
+            .get("model")
+            .and_then(|v| v.as_str())
+            .and_then(|id| self.empty_shell_pre_clamp_max_tokens.get(id));
+        let restore = cap.and_then(|&cap| {
+            let value = body.get_mut("max_tokens")?;
+            (value.as_u64()? > cap).then(|| std::mem::replace(value, cap.into()))
+        });
+        let bytes = serde_json::to_vec(body).expect("valid JSON").into();
+        let summary = body_summary(json);
+        if let Some(tokens) = restore {
+            json.as_mut().unwrap()["max_tokens"] = tokens;
+        }
+        (bytes, summary)
+    }
+
     pub(super) async fn dispatch(
         &self,
         req: Request<'_>,
@@ -96,6 +123,18 @@ impl Proxy {
         }
     }
 
+    // 运行时状态可能在并发排队或等令牌期间改变，不能固定在路由预览时。
+    async fn next_backup(&self, candidates: &[&str]) -> Option<usize> {
+        for (index, model) in candidates.iter().enumerate() {
+            if self.retirement_remaining(model).await == 0
+                && !self.key_pool.all_active_blocked_for(model).await
+            {
+                return Some(index);
+            }
+        }
+        None
+    }
+
     async fn route_models(
         &self,
         original: &Request<'_>,
@@ -126,21 +165,18 @@ impl Proxy {
             }
         }
         let mut switches = 0u32;
-        for (i, &model) in targets.iter().enumerate() {
+        let mut i = 0;
+        loop {
+            let model = targets[i];
+            let remaining = &targets[i + 1..];
             let mut req = original.clone();
-            req.has_backup = i + 1 < targets.len();
+            req.has_backup = self.next_backup(remaining).await.is_some();
             // 明确配置的备用全部不兼容时直接交付主模型的容量错误。
             req.retry_capacity_on_same_model = !req.has_backup && (i > 0 || !configured);
             if i > 0 {
                 let mut body = original.json.expect("validated fallback body").clone();
                 body["model"] = model.into();
-                if let Some(&cap) = self.empty_shell_pre_clamp_max_tokens.get(model) {
-                    if body["max_tokens"].as_u64().is_some_and(|n| n > cap) {
-                        body["max_tokens"] = cap.into();
-                    }
-                }
-                req.body = serde_json::to_vec(&body).expect("valid JSON").into();
-                req.summary = body_summary(&Some(body));
+                (req.body, req.summary) = self.encode_target(&mut Some(body), Bytes::new());
                 req.model = model;
                 req.alias = None;
                 switches += 1;
@@ -152,7 +188,9 @@ impl Proxy {
                     "切换备用模型"
                 );
             }
-            let mut resp = self.run_attempts(&mut req, timeout, attempts).await?;
+            let mut resp = self
+                .run_attempts(&mut req, remaining, timeout, attempts)
+                .await?;
             let headers = resp.headers_mut();
             headers.remove("x-proxy-model");
             headers.remove("x-proxy-failover");
@@ -168,11 +206,14 @@ impl Proxy {
             if *attempts > self.retry_config.max_retries || !req.has_backup {
                 return Ok(resp);
             }
+            let Some(next) = self.next_backup(remaining).await else {
+                return Ok(resp);
+            };
+            i += 1 + next;
             self.metrics
                 .models
                 .record(self.metrics_model(model), Event::Switch(reason.0));
         }
-        unreachable!("the final target always returns a response")
     }
 
     async fn acquire_key(
@@ -217,17 +258,13 @@ impl Proxy {
     async fn run_attempts(
         &self,
         req: &mut Request<'_>,
+        remaining: &[&str],
         timeout: u64,
         current_attempt: &mut u32,
     ) -> Result<warp::reply::Response, Rejection> {
         let label = self.metrics_model(req.model);
         if req.url.ends_with("/v1/chat/completions")
-            && self
-                .retired
-                .lock()
-                .await
-                .get(req.model)
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(300))
+            && self.retirement_remaining(req.model).await > 0
         {
             let mut gone = failure(
                 StatusCode::GONE,
@@ -260,7 +297,7 @@ impl Proxy {
         };
         // Reserve the recovery trial before joining the concurrency queue.
         // Otherwise parallel requests queue behind the trial and all hit the primary.
-        let permit = match gate {
+        let mut permit = match gate {
             Some(g) => match g.enter() {
                 Some(p) => Some(p),
                 None => return Ok(skip_slow()),
@@ -295,7 +332,11 @@ impl Proxy {
         };
         // A different in-flight request can trigger cooldown while we wait.
         if permit.as_ref().is_some_and(|p| !p.is_current()) {
-            return Ok(skip_slow());
+            if self.next_backup(remaining).await.is_some() {
+                return Ok(skip_slow());
+            }
+            permit = None;
+            req.has_backup = false;
         }
         let mut tried = Vec::new();
         let mut shells = 0;
@@ -329,6 +370,11 @@ impl Proxy {
                 }
                 return Ok(unavailable);
             };
+            if req.has_backup && self.next_backup(remaining).await.is_none() {
+                // 只剩当前目标时，继续遵守硬时限，停用提前切换和慢响应计数。
+                req.has_backup = false;
+                permit = None;
+            }
             *current_attempt = attempt.saturating_add(1);
             if attempt > 0 {
                 self.metrics.inc_retry_attempt_failure();
@@ -345,8 +391,7 @@ impl Proxy {
                     if shells > 0 {
                         self.metrics.inc_empty_shell_total(label, "retry_ok");
                     }
-                    let idle =
-                        (req.streaming && timeout != 0).then(|| Duration::from_secs(timeout));
+                    let idle = (timeout != 0).then(|| Duration::from_secs(timeout));
                     return Ok(lifecycle::guard_body(resp, guard, slot, idle, req.start));
                 }
                 Ok(AttemptResponse::Shell(body)) => {

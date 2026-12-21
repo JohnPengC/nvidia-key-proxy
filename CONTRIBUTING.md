@@ -36,7 +36,7 @@ FAILURE_LOG_DISABLE=1 cargo test --release --locked --test operations --test com
 
 [发布工作流](.github/workflows/release.yml)支持 Linux x86_64 和 ARM64、macOS Intel 和 Apple Silicon、Windows x86_64。手动运行只上传 Actions 构建产物。推送与 `Cargo.toml` 版本一致的 `v` 标签时，工作流在 CI 和五个平台全部通过后创建 GitHub Release 草稿。人工检查文件和变更说明后再公开。构建产物目前未签名，也未做 macOS 公证。
 
-本地先构建 release，再运行以下命令。脚本只打包本机目标，输出到 `target/dist/`，再解压检查版本、配置和直连路由。校验和不能替代发布者签名。
+本地先构建 release，再运行以下命令。脚本只打包本机目标，输出到 `target/dist/`，再解压检查版本、配置和直连路由。解压后的程序还会连接本机模拟上游，验证 413、故障转移、SSE、监控面板和体检。校验和不能替代发布者签名。
 
 ```bash
 python3 scripts/package_release.py --target "$(rustc --print host-tuple)"

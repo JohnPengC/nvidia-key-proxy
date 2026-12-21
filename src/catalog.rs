@@ -50,26 +50,43 @@ pub struct Options {
     pub json: bool,
 }
 
-async fn directory(client: &reqwest::Client, c: &Config) -> Option<HashSet<String>> {
-    let value = client
+#[derive(Default)]
+struct Directory {
+    models: Option<HashSet<String>>,
+    pause: Option<&'static str>,
+}
+
+async fn directory(client: &reqwest::Client, c: &Config) -> Directory {
+    let Ok(resp) = client
         .get(format!("{}/v1/models", c.base_url.trim_end_matches('/')))
         .timeout(Duration::from_secs(c.health_check.timeout_seconds))
         .send()
         .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json::<Value>()
-        .await
-        .ok()?;
-    Some(
-        value
-            .get("data")?
-            .as_array()?
-            .iter()
-            .filter_map(|v| v["id"].as_str().map(String::from))
-            .collect(),
-    )
+    else {
+        return Directory::default();
+    };
+    let pause = if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+        Some("catalog_rate_limited")
+    } else if resp.headers().contains_key("retry-after") {
+        Some("catalog_retry_after")
+    } else {
+        None
+    };
+    let models = if resp.status().is_success() {
+        resp.json::<Value>().await.ok().and_then(|value| {
+            Some(
+                value
+                    .get("data")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|v| v["id"].as_str().map(String::from))
+                    .collect(),
+            )
+        })
+    } else {
+        None
+    };
+    Directory { models, pause }
 }
 pub async fn check(config: &Config, probe: bool) -> bool {
     let mut options = Options::default();
@@ -100,7 +117,7 @@ pub async fn run(c: &Config, opts: &Options) -> bool {
         if opts.json {
             println!(
                 "{}",
-                json!({"error":reason,"planned_requests":planned,"sent_requests":0,"results":[]})
+                json!({"error":reason,"ok":false,"complete":false,"planned_requests":planned,"sent_requests":0,"results":[]})
             );
         }
         false
@@ -123,7 +140,10 @@ pub async fn run(c: &Config, opts: &Options) -> bool {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("HTTP client");
-    let catalog = directory(&client, c).await;
+    let Directory {
+        models: catalog,
+        pause,
+    } = directory(&client, c).await;
     if !opts.json {
         match &catalog {
             Some(ids) => println!("catalog models={}", ids.len()),
@@ -152,6 +172,8 @@ pub async fn run(c: &Config, opts: &Options) -> bool {
             let mut row = if check == "catalog" {
                 ok &= listed == "listed";
                 json!({"result":"skipped"})
+            } else if let Some(reason) = pause {
+                json!({"result":"unknown","skipped":reason})
             } else if stop_key || stop_target {
                 json!({"result":"unknown","skipped":if stop_key{"key_unavailable"}else{"model_unavailable"}})
             } else {
@@ -185,6 +207,9 @@ pub async fn run(c: &Config, opts: &Options) -> bool {
             row["catalog"] = json!(listed);
             row["check"] = json!(check);
             if !opts.json {
+                if let Some(reason) = row["skipped"].as_str() {
+                    eprintln!("{target} {check} skipped: {reason}");
+                }
                 println!(
                     "{} -> {target} catalog={listed} probe={} check={check} elapsed_ms={}",
                     aliases.join(", "),
@@ -195,10 +220,12 @@ pub async fn run(c: &Config, opts: &Options) -> bool {
             results.push(row);
         }
     }
+    let complete = sent == planned && (planned != 0 || catalog.is_some());
+    ok &= complete;
     if opts.json {
         println!(
             "{}",
-            json!({"timestamp":time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),"catalog_models":catalog.as_ref().map(HashSet::len),"planned_requests":planned,"sent_requests":sent,"results":results,"ok":ok})
+            json!({"timestamp":time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).ok(),"catalog_models":catalog.as_ref().map(HashSet::len),"planned_requests":planned,"sent_requests":sent,"complete":complete,"results":results,"ok":ok})
         );
     }
     ok

@@ -14,76 +14,22 @@ fn test_config() -> Config {
             std::env::set_var("FAILURE_LOG_DISABLE", "1");
         }
     });
-    Config {
-        listen_addr: "127.0.0.1:0".to_string(),
-        base_url: "http://example.com".to_string(),
-        keys: vec!["dummy_key".to_string()],
-        rate_limiter: RateLimiterConfig {
-            qps_per_key: 1.0,
-            burst: 1,
-            token_wait_ms: 0,
-            ..Default::default()
-        },
-        cooldown: CooldownConfig {
-            base_seconds: 1,
-            max_seconds: 10,
-            scan_interval_seconds: 5,
-        },
-        health_check: HealthCheckConfig {
-            interval_seconds: 30,
-            timeout_seconds: 5,
-            max_consecutive_failures: 3,
-        },
-        observability: ObservabilityConfig {
-            enable_metrics: true,
-            metrics_path: "/metrics".to_string(),
-            log_level: "info".to_string(),
-        },
-        request_timeout_seconds: 60,
-        retry: RetryConfig::default(),
-        model_aliases: std::collections::HashMap::new(),
-        model_fallbacks: Default::default(),
-        model_capabilities: Default::default(),
-        model_fallback_timeout_seconds: 0,
-        model_header_timeout_seconds: Default::default(),
-        alias_fallback_timeout_seconds: Default::default(),
-        slow_model: None,
-        scheduled_probe: None,
-        allow_local_base_url: false,
-        auth: AuthConfig::default(),
-        inject_stream_usage: true,
-        synthesize_empty_choices: true,
-        retry_on_empty_shell: true,
-        empty_shell_retry_max_tokens: 8192,
-        empty_shell_retry_attempts: 2,
-        empty_shell_probe_before_retry: true,
-        empty_shell_retry_backoff_base_ms: 500,
-        empty_shell_retry_backoff_max_ms: 5000,
-        empty_shell_pre_clamp_max_tokens: default_empty_shell_pre_clamp_max_tokens(),
-        empty_shell_no_retry_prompt_tokens: 90000,
-        request_max_prompt_tokens: default_request_max_prompt_tokens(),
-        request_max_prompt_tokens_per_model: std::collections::HashMap::new(),
-        est_image_token_cost: 1500,
-        est_audio_token_per_kb: 16,
-        est_audio_token_cap: 10000,
-        est_unknown_part_token_cap: 2000,
-        circuit_breaker_threshold: 3,
-        circuit_breaker_per_model: true,
-        retry_on_503: true,
-        probe_before_503_retry: true,
-        retry_on_500: true,
-        max_tokens_max: 100_000,
-        concurrency_limit_per_model: std::collections::HashMap::new(),
-        concurrency_queue_timeout_ms: 5000,
-        request_timeout_streaming_seconds: 0,
-        upstream_connect_timeout_secs: 5,
-        upstream_pool_idle_timeout_secs: 90,
-        retry_jitter_ms: 100,
-        network_breaker_threshold: nvidia_key_proxy::config::default_network_breaker_threshold(),
-        network_breaker_window_secs: nvidia_key_proxy::config::default_network_breaker_window_secs(
-        ),
-        request_body_max_bytes: nvidia_key_proxy::config::default_request_body_max_bytes(),
-    }
+    toml::from_str(
+        r#"
+        listen_addr = "127.0.0.1:0"
+        base_url = "http://example.com"
+        keys = ["dummy_key"]
+        request_timeout_seconds = 60
+        [rate_limiter]
+        qps_per_key = 1.0
+        burst = 1
+        token_wait_ms = 0
+        [cooldown]
+        base_seconds = 1
+        max_seconds = 10
+    "#,
+    )
+    .unwrap()
 }
 
 fn test_config_with_base(base_url: &str) -> Config {

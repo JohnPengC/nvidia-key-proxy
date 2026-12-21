@@ -1,3 +1,5 @@
+#[path = "operations/preflight.rs"]
+mod preflight;
 use nvidia_key_proxy::{build_routes, AppState, Config};
 use serde_json::{json, Value};
 use warp::test::request;

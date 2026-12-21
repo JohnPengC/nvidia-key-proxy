@@ -73,6 +73,8 @@ tools = false
 | `failure_stage` | 连接阶段 `connect`、响应头到达前 `before_headers` 或读取正文期间 `body`。仅网络或超时失败时提供 |
 | `headers_ms`、`first_reasoning_ms`、`first_text_ms`、`first_tool_ms`、`elapsed_ms` | 从发起请求起算，分别对应响应头、首次非空推理片段、正文、工具调用与整次检查。工具流可能没有正文 |
 | `usage`、`estimated_prompt_tokens` | 对比上游实际报告和本地粗估。没有 usage 时无法据此确定实际用量 |
+| `complete`、`ok` | 推理体检中，前者表示所有计划请求均已发出，后者还要求目录可读且每项检查通过。计划未完成时两者都为 `false`，命令返回 1 |
+| `skipped` | 目录返回 429 对应 `catalog_rate_limited`，其他带 `Retry-After` 的目录响应对应 `catalog_retry_after`。两种情况均暂停本轮全部推理，不在本轮自动重试 |
 | `planned_requests`、`sent_requests` | 比较计划和实际发起的推理数。认证异常、429 或明确等待指令会停止该密钥后续检查。退役、404 或降级只跳过该目标剩余检查 |
 
 单个样本不能证明所有工具、所有 Schema 或模型的最大上下文长度。图片和音频目前使用手动声明，体检不发送媒体。将确认不适用的能力设置为 `false`，详见[备用筛选](reference.md#按请求筛选备用模型)。

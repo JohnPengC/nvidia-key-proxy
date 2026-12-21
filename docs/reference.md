@@ -84,7 +84,7 @@ streaming = true
 | `structured_output` | `response_format.type` 为 `json_object` 或 `json_schema` |
 | `streaming` | `stream = true` |
 
-上述配置下，带工具的请求在主模型返回可切换的 503 后，直接尝试 `vendor/agent`。被跳过的目标不消耗令牌或重试预算。没有合适目标时，不启用备用响应头时限，保留主模型的容量错误。调低并发上限时，现有请求继续运行并占用名额，只有在途数低于新上限时才允许新的请求进入。
+上述配置下，带工具的请求在主模型返回可切换的 503 后，直接尝试 `vendor/agent`。被跳过的目标不消耗令牌或重试预算。已缓存退役或所有活跃密钥均对其熔断的备用目标也会跳过。各目标独立按原始请求预算和自身上限限制输出。没有合适目标时，不启用备用响应头时限，保留主模型的容量错误。调低并发上限时，现有请求继续运行并占用名额，只有在途数低于新上限时才允许新的请求进入。
 
 ## 监控面板
 
@@ -109,7 +109,7 @@ HTTP 成功率按收到的响应状态计算。面板的「流式回答」对应
 | `listen_addr` | 监听地址 | `127.0.0.1:8888` |
 | `base_url` | NVIDIA API base URL | `https://integrate.api.nvidia.com` |
 | `keys` | NVIDIA API key 列表 | 必填（或 `NVIDIA_KEYS` 环境变量） |
-| `request_timeout_seconds` | 从模型排队至响应交付的总预算，含重试，0 关闭 | `600` |
+| `request_timeout_seconds` | 从模型排队至响应交付的总预算，含重试。也限制非流式响应交付后每次读取的空闲时间。0 关闭 | `600` |
 | `request_timeout_streaming_seconds` | 流式请求的响应准备预算与后续每次读空闲时限，0 继承主超时 | `0` |
 | `max_tokens_max` | `max_tokens` 校验上限；超过则丢弃该字段 | `100_000` |
 | `retry_on_empty_shell` | 对 NVIDIA 空壳软失败（200 带 `choices:[]`、`usage:null`）做重试 | `true` |
@@ -231,7 +231,7 @@ burst = 2
 
 `--validate` 只执行本地配置加载和校验。`--explain-route` 无需密钥，按静态配置预览候选顺序。退出码 0 表示成功，1 表示校验或检查未通过，2 表示命令行选项错误。
 
-`--check-config` 读取模型目录。加 `--probe` 后，默认使用第一把密钥对每个不同目标发一次短对话，最多生成 128 个 token，单次超时 120 秒。没有配置任何目标时，请使用 `--model` 显式指定。推理检查成功要求目录可读取、所选检查全部通过。命令不启动监听、不修改配置。详见[体检选项、预算和 JSON 报告](nvidia-roadmap.md)。
+`--check-config` 读取模型目录。加 `--probe` 后，默认使用第一把密钥对每个不同目标发一次短对话，最多生成 128 个 token，单次超时 120 秒。没有配置任何目标时，请使用 `--model` 显式指定。推理检查成功要求目录可读取、所选检查全部通过。目录返回 429 或带有 `Retry-After` 时暂停本轮推理。计划中的检查有任何一项未发送，CLI 返回退出码 1。命令不启动监听、不修改配置。详见[体检选项、预算和 JSON 报告](nvidia-roadmap.md)。
 
 `retry.max_retries` 不含首次调用。空壳重试还受 `empty_shell_retry_attempts` 限制。网络错误、可重试的认证错误、500、503 和空壳共用重试预算。429 触发密钥冷却，明确的 410 会让同目标聊天请求在 300 秒内快速失败。未配置备用列表时只使用原模型。已交付的流中断后不重放。
 
@@ -297,7 +297,7 @@ burst = 2
 | GET | `/dashboard/api` | 管理令牌优先 | 无密钥内容的监控快照 |
 | GET | `/live` | 无 | 进程存活返回 204 |
 | GET | `/health` | 无 | 启动探测完成且缓存中有活跃密钥返回 204，否则 503 |
-| * | `/v1/*` | 前置 | 兼容转发，暂不支持 `/v1/messages` 与 `/v1/responses` |
+| * | `/v1/*` | 前置 | 兼容转发，保留原始查询参数。模型目录由本地缓存处理。暂不支持 `/v1/messages` 与 `/v1/responses` |
 | GET | `/admin/keys` | admin | 列出每个 key 的状态（脱敏）与实时统计 |
 | POST | `/admin/keys` | admin | 请求体为 JSON 字符串数组或 `{"keys":[...]}`，返回三个脱敏列表 |
 | DELETE | `/admin/keys` | admin | 请求体 `{"key":"…"}`，不存在返回 404 |

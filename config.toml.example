@@ -9,7 +9,7 @@ base_url = "https://integrate.api.nvidia.com"
 keys = []
 
 # 顶层字段必须放在第一个 [表名] 之前。
-# 从请求调度到交付响应的总时限，所有尝试共享。0 关闭。
+# 所有尝试共享交付前的总时限。非流式响应交付后，每次等待读取也受此时限约束。0 关闭。
 request_timeout_seconds = 600
 # 流式请求的准备时限和单次读空闲时限，0 继承主时限。
 request_timeout_streaming_seconds = 0

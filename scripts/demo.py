@@ -91,8 +91,8 @@ def verify(port, upstream, only_limit):
     print("PASS  SSE [DONE] · cached retirement · dashboard")
 
 
-def run(serve=False, port=0, only_limit=False):
-    if not BINARY.is_file():
+def run(serve=False, port=0, only_limit=False, *, binary=BINARY):
+    if not binary.is_file():
         raise SystemExit("Build first: cargo build --release --locked")
     with socket.socket() as sock:
         sock.bind((LOOPBACK, port))
@@ -118,7 +118,7 @@ my-chat = "demo/primary"
         env.update(NVIDIA_CONFIG_PATH=str(config), FAILURE_LOG_DISABLE="1", RUST_LOG="error",
                    NVIDIA_KEYS="nvapi-local-only", NVIDIA_LISTEN_ADDR=f"127.0.0.1:{port}",
                    NVIDIA_BASE_URL=f"http://127.0.0.1:{upstream.server_port}")
-        with subprocess.Popen([str(BINARY)], cwd=folder, env=env) as process:
+        with subprocess.Popen([str(binary)], cwd=folder, env=env) as process:
             try:
                 for _ in range(100):
                     if process.poll() is not None:
@@ -134,15 +134,16 @@ my-chat = "demo/primary"
                 verify(port, upstream, only_limit)
                 if not only_limit:
                     preview = subprocess.check_output(
-                        [str(BINARY), "--explain-route", "my-chat", "--requires", "streaming",
+                        [str(binary), "--explain-route", "my-chat", "--requires", "streaming",
                          "--prompt-tokens", "10", "--json"], cwd=folder, env=env)
                     if json.loads(preview)["order"] != ["demo/primary", "demo/backup"]:
                         raise RuntimeError("Offline routing preview did not match the sample")
                     report = subprocess.check_output(
-                        [str(BINARY), "--check-config", "--probe", "--model", "demo/backup",
+                        [str(binary), "--check-config", "--probe", "--model", "demo/backup",
                          "--checks", "text,stream", "--max-probe-requests", "2", "--json"],
                         cwd=folder, env=env)
-                    if json.loads(report)["sent_requests"] != 2:
+                    summary = json.loads(report)
+                    if not summary["complete"] or not summary["ok"] or summary["sent_requests"] != 2:
                         raise RuntimeError("Unexpected number of simulated probes")
                     print("PASS  offline route preview · simulated text and stream probes")
                 if serve:

@@ -264,16 +264,16 @@ pub fn build_routes(
             }
         })
         .untuple_one()
+        .and(warp::query::raw().or(warp::any().map(String::new)).unify())
         .and(bounded_body(state.config.request_body_max_bytes))
-        .and(warp::addr::remote())
         .and_then({
             let runtime = state.runtime.clone();
-            move |path, method, headers, body, remote| {
+            move |path, method, headers, query, body| {
                 let runtime = runtime.clone();
                 async move {
                     let proxy = runtime.proxy().await;
                     proxy
-                        .handle_request(path, method, headers, body, remote)
+                        .handle_request_with_query(path, method, headers, body, query)
                         .await
                 }
             }

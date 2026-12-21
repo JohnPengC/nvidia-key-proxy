@@ -134,6 +134,8 @@ curl -i http://127.0.0.1:18888/v1/chat/completions \
 ./target/release/nvidia-key-proxy --check-config --probe --model my-chat --checks stream,tools --max-probe-requests 2 --json
 ```
 
+自动化验收请检查退出码。体检未全部发出时，`complete` 和 `ok` 均为 `false`，命令返回 1。目录返回 429 或携带 `Retry-After` 时，本轮跳过推理检查。
+
 排查慢响应时可[分别测量响应头、首段推理和正文](docs/nvidia-roadmap.md#诊断首段正文延迟)。更多示例见 [JSON Schema、长上下文及结果解读](docs/nvidia-roadmap.md)。若多把密钥共用额度，可以按需启用[总限速和分组限速](docs/reference.md#共享限速)。
 
 ## 监控与诊断

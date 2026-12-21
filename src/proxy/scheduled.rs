@@ -33,6 +33,9 @@ impl Proxy {
             return json!({"result":"quota_wait"});
         }
         let key = guard.0.key().await;
+        if guard.0.revoked() {
+            return json!({"result":"no_available_keys"});
+        }
         let options = Options {
             timeout,
             ..Default::default()

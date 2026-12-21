@@ -61,7 +61,7 @@ pub struct Config {
     /// 图片的 chat 请求。可通过 `NVIDIA_REQUEST_BODY_MAX_BYTES` 覆盖。
     #[serde(default = "default_request_body_max_bytes")]
     pub request_body_max_bytes: u64,
-    /// 调度、重试与响应交付前的总时限。单位为秒，0 关闭。
+    /// 调度到交付前的总时限，也限制非流式响应交付后的每次读空闲时间。单位为秒，0 关闭。
     #[serde(default = "default_request_timeout_seconds")]
     pub request_timeout_seconds: u64,
     /// 重试/上游错误策略（指数退避、禁用 key 的阈值）。
@@ -416,11 +416,6 @@ fn default_empty_shell_no_retry_prompt_tokens() -> u64 {
     90000
 }
 
-/// 硬 prompt-token 全局上限默认值的公开封装。供 `proxy.rs` / `key_pool.rs` /
-/// `integration_test.rs` 中的测试脚手架使用，使其手工构造的 `Config` 遵循
-/// 生产默认值而无需重述该字面量（与 `default_empty_shell_pre_clamp_max_tokens`
-/// 镜像对应）。
-///
 /// 默认 **0 = 不限制**（2026-10-10 起）。历史上是 90000，后来按 kimi-k3 的
 /// 256K 窗口调到 220000；2026-10-04 它把 glm-5.3-flash（实测窗口 ≥324k 真实
 /// token）在 est 220k 处连续误杀 28 次——est/real 比随语言与代码构成漂移
@@ -1641,79 +1636,31 @@ impl Config {
 }
 
 #[cfg(test)]
+pub(crate) fn test_defaults() -> Config {
+    toml::from_str("").expect("production defaults must deserialize")
+}
+
+#[cfg(test)]
 mod config_validation_tests {
     use super::*;
 
     fn base_valid_config() -> Config {
         Config {
-            listen_addr: "127.0.0.1:8888".to_string(),
-            base_url: "https://integrate.api.nvidia.com".to_string(),
             keys: vec!["nvapi-realvalidkey1234567890".to_string()],
-            rate_limiter: RateLimiterConfig {
-                qps_per_key: 0.65,
-                burst: 8,
-                token_wait_ms: 200,
-                ..Default::default()
-            },
-            cooldown: CooldownConfig {
-                base_seconds: 60,
-                max_seconds: 600,
-                scan_interval_seconds: 5,
-            },
-            health_check: HealthCheckConfig {
-                interval_seconds: 30,
-                timeout_seconds: 5,
-                max_consecutive_failures: 3,
-            },
-            observability: ObservabilityConfig {
-                enable_metrics: true,
-                metrics_path: "/metrics".to_string(),
-                log_level: "info".to_string(),
-            },
             request_timeout_seconds: 60,
-            request_timeout_streaming_seconds: 0,
-            retry: RetryConfig::default(),
-            model_aliases: std::collections::HashMap::new(),
-            model_fallbacks: Default::default(),
-            model_capabilities: Default::default(),
-            model_fallback_timeout_seconds: 0,
-            model_header_timeout_seconds: Default::default(),
-            alias_fallback_timeout_seconds: Default::default(),
-            slow_model: None,
-            scheduled_probe: None,
-            allow_local_base_url: false,
-            auth: AuthConfig::default(),
-            inject_stream_usage: true,
-            synthesize_empty_choices: true,
-            retry_on_empty_shell: true,
-            empty_shell_retry_max_tokens: 8192,
-            empty_shell_retry_attempts: 2,
-            empty_shell_probe_before_retry: true,
-            empty_shell_retry_backoff_base_ms: 500,
-            empty_shell_retry_backoff_max_ms: 5000,
-            empty_shell_pre_clamp_max_tokens: default_empty_shell_pre_clamp_max_tokens(),
-            empty_shell_no_retry_prompt_tokens: default_empty_shell_no_retry_prompt_tokens(),
-            request_max_prompt_tokens: default_request_max_prompt_tokens(),
-            request_max_prompt_tokens_per_model: std::collections::HashMap::new(),
-            est_image_token_cost: default_est_image_token_cost(),
-            est_audio_token_per_kb: default_est_audio_token_per_kb(),
-            est_audio_token_cap: default_est_audio_token_cap(),
-            est_unknown_part_token_cap: default_est_unknown_part_token_cap(),
-            circuit_breaker_threshold: 3,
-            circuit_breaker_per_model: true,
-            retry_on_503: true,
-            probe_before_503_retry: true,
-            retry_on_500: true,
-            max_tokens_max: 100_000,
-            concurrency_limit_per_model: std::collections::HashMap::new(),
-            concurrency_queue_timeout_ms: 5000,
-            upstream_connect_timeout_secs: 5,
-            upstream_pool_idle_timeout_secs: 90,
-            retry_jitter_ms: 100,
-            network_breaker_threshold: default_network_breaker_threshold(),
-            network_breaker_window_secs: default_network_breaker_window_secs(),
-            request_body_max_bytes: crate::config::default_request_body_max_bytes(),
+            ..test_defaults()
         }
+    }
+
+    #[test]
+    fn default_routing_and_deadlines_are_opt_in() {
+        let cfg = test_defaults();
+        assert_eq!(cfg.request_timeout_seconds, 600);
+        assert_eq!(cfg.request_timeout_streaming_seconds, 0);
+        assert!(cfg.model_fallbacks.is_empty());
+        assert!(cfg.alias_fallback_timeout_seconds.is_empty());
+        assert!(cfg.scheduled_probe.is_none());
+        assert!(cfg.slow_model.is_none());
     }
 
     #[test]

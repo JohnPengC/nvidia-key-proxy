@@ -403,9 +403,7 @@ fn coerce_sse_chunk(chunk: &Bytes) -> Bytes {
                 if before != after {
                     out.push_str("data: ");
                     out.push_str(&after);
-                    if line.ends_with('\n') {
-                        out.push('\n');
-                    }
+                    out.push_str(&line[trimmed.len()..]);
                     changed = true;
                     continue;
                 }
@@ -1022,132 +1020,27 @@ fn parse_usage(v: &serde_json::Value) -> Option<Usage> {
     })
 }
 
-/// `coerce_sse_chunk` 的有状态流包装：把跨 chunk 边界拆分的 `data:` 行重拼
-/// 后再强转其数值型 `error.code`，治愈原逐-chunk 实现的盲区。
-///
-/// 旧的 `coerce_sse_chunk(chunk)` 对单个 chunk 操作、不带跨 chunk 状态：当一个
-/// `data: {"error":{"code":400}}\n\n` 事件被上游的 `bytes_stream()` 拆到两个
-/// chunk 边界上时，每一半的 JSON 解析都失败、原样转发 → 数值 `code` 漏过做强转，
-/// 客户端仍可能拿到数值 `code` 触发 cc-switch 422。NVIDIA 的错误事件虽短、大多
-/// 单 chunk 到达，但流式 body 在上面这种小事件之外也可能被任意切分。
-///
-/// 本 tap 维护一个原始字节累加器 `feed_buf`（与 `UsageTap` 同样的 `valid_up_to`
-/// 策略处理跨 chunk 的多字节 UTF-8 码点）和一个待处理行 carry。每次 feed 一 chunk：
-/// 累加字节 → 剥离最长有效 UTF-8 前缀 → 处理所有以 `\n` 结尾的完整行（每行跑一遍
-/// `coerce_sse_chunk` 的逐行强转逻辑）→ 把不完整的尾行留在 carry 里等下一 chunk。
-/// 没有发生任何强转时，poll_next 直接转发原始 chunk 字节；发生强转时转发改写后的
-/// 字节。hold-back 的代价仅是一个不完整尾行的延迟（下一 chunk 到来即放行）。
-///
-/// 注意：本结构体只持有重组 + 强转所需状态；不读 usage、不发 metric——那些由下游
-/// 的 `UsageTap` 负责。两层 tap 因此正交、可独立演进。
+/// 只改写完整的 SSE 行，跨块字节和无法解析的行原样保留。
 struct CoerceSseTap<S> {
     inner: S,
-    /// 原始字节累加器，处理跨 chunk 的多字节 UTF-8 与跨 chunk 的 `\n` 行边界。
-    feed_buf: Vec<u8>,
-    /// 已确认 UTF-8 完整、等待按 `\n` 切行的待处理文本。
-    carry: String,
+    lines: crate::protocol::Lines,
 }
 
-impl<S> CoerceSseTap<S>
-where
-    S: Stream<Item = Result<Bytes, std::io::Error>> + Unpin + Send,
-{
-    /// feed 一个 chunk：累加字节、剥离 UTF-8、按完整 `\n` 行强转、保留尾残行。
-    /// 返回本 chunk 处理后应当向下游 emit 的字节（可能等于原 chunk 前 `<=len`
-    /// 部分，也可能是改写后的、可能更短/更长）。未到 `\n` 的尾行不在此 emit、
-    /// 留 carry 等下一 chunk；故 emit 的字节数严格等于「本 chunk 中截至最后一个
-    /// `\n`（含）的字节数」，除非 carry 里前一段不完整尾行也在本 chunk 被补全——
-    /// 那时 emit 里会带上那前段的强转结果，但本 chunk 的对应字节只 emit 一次。
+impl<S> CoerceSseTap<S> {
     fn feed(&mut self, chunk: &Bytes) -> Bytes {
-        self.feed_buf.extend_from_slice(chunk);
-        // 剥离最长有效 UTF-8 前缀；非法尾字节（部分多字节码点）留在 feed_buf。
-        let (text, consumed) = match std::str::from_utf8(&self.feed_buf) {
-            Ok(s) => (s, self.feed_buf.len()),
-            Err(e) => {
-                let up = e.valid_up_to();
-                if up == 0 {
-                    // 整段至今非 UTF-8（例如上游 gzipped body）：不常驻全 body，
-                    // 清空缓冲、原样转发本 chunk（强转不可能在这些字节上成立）。
-                    self.feed_buf.clear();
-                    return chunk.clone();
-                }
-                let t = std::str::from_utf8(&self.feed_buf[..up])
-                    .expect("valid_up_to bytes are valid UTF-8");
-                (t, up)
-            }
-        };
-        let appended = text.to_string();
-        self.feed_buf.drain(..consumed);
-        // carry = 上一 chunk 留下的不完整尾行（无 `\n`）；先接上本次的新文本，
-        // 形成一个连续文本块，再按 `\n` 切完整行强转、把尾残行留回 carry。
-        let mut block = std::mem::take(&mut self.carry);
-        block.push_str(&appended);
-        // 找最后一个 `\n`：它之前（含）是完整行（含 carry 前缀被本次补全的），
-        // 之后是无 `\n` 的尾残行，留回 carry 等下一 chunk。若根本没有 `\n`，
-        // 整段块都是尾残行 → 留 carry、emit 空（不向下游 emit 本 chunk 任何字节；
-        // 它会在下一 chunk 把这行补全后一起放行）。
-        let split = match block.rfind('\n') {
-            Some(i) => i + 1, // 完整行截止于 `\n` 之后一字节
-            None => {
-                // 整段都是不完整尾行：留 carry，本 chunk 不 emit 任何字节。
-                self.carry = block;
-                return Bytes::new();
-            }
-        };
-        let complete: String = block.drain(..split).collect();
-        // block 里剩的（若有）即新的尾残行。
-        if !block.is_empty() {
-            self.carry = block;
-        }
-        // 对完整行段跑逐行强转。逐行跑 coerce_sse_chunk（其内部对单行做
-        // `data:` JSON 解析 + code 强转 + 重序列化）。
-        let mut changed = false;
-        let mut out = String::with_capacity(complete.len() + 64);
-        for line in complete.split_inclusive('\n') {
-            // 快路径：coerce 只在行内含 `"code"` 时才可能改动；对不含它的行
-            // 直接放行，避免逐行 `Bytes` 分配 + JSON 解析尝试。
-            if !line.contains("\"code\"") {
-                out.push_str(line);
-                continue;
-            }
-            let coerced_line = coerce_sse_chunk(&Bytes::from(line.to_string()));
-            if coerced_line.len() != line.len() || coerced_line.as_ref() != line.as_bytes() {
-                changed = true;
-                out.push_str(std::str::from_utf8(&coerced_line).unwrap_or(line));
+        let mut out = Vec::new();
+        self.lines.feed(chunk, |line, complete| {
+            if complete && line.starts_with(b"data:") && line.windows(6).any(|w| w == b"\"code\"") {
+                out.extend_from_slice(&coerce_sse_chunk(&Bytes::copy_from_slice(line)));
             } else {
-                out.push_str(line);
+                out.extend_from_slice(line);
             }
-        }
-        if !changed {
-            // 无强转：emit 完整行段的原样字节。注意 split 切的是 carry+appended
-            // 的连接结果，而 emit 应当保持字节身份稳定——这里直接返回 complete
-            // 的 String（与原始字节语义等价，因 carry 已在本 chunk 把上次的尾残
-            // 行补全且未做任何改动）。客户端最终看到的字节流与上游逐字节一致。
-            return Bytes::from(complete);
-        }
-        Bytes::from(out)
+        });
+        out.into()
     }
 
-    /// 流结束：把 carry 里的尾残行（无最终 `\n`）也强转一次再放行。若无残行
-    /// 或强转未改动则返回 None。
     fn flush_trailing(&mut self) -> Option<Bytes> {
-        // 先把 feed_buf 里残留的任何字节（最终部分码点）尽力转成 lossy 字符串。
-        if !self.feed_buf.is_empty() {
-            let rest = String::from_utf8_lossy(&self.feed_buf).into_owned();
-            self.carry.push_str(&rest);
-            self.feed_buf.clear();
-        }
-        if self.carry.is_empty() {
-            return None;
-        }
-        let line = std::mem::take(&mut self.carry);
-        let coerced = coerce_sse_chunk(&Bytes::from(line.clone()));
-        if coerced.len() == line.len() && coerced.as_ref() == line.as_bytes() {
-            // 未改动：仍需把原尾行放行（否则丢字节）。
-            Some(Bytes::from(line))
-        } else {
-            Some(coerced)
-        }
+        self.lines.finish().map(|line| coerce_sse_chunk(&line))
     }
 }
 
@@ -1171,7 +1064,6 @@ where
                 if let Some(b) = self.flush_trailing() {
                     return std::task::Poll::Ready(Some(Ok(b)));
                 }
-                // 到 None 时 carry/feed_buf 已被 flush_trailing 清空（含 lossy 收尾）。
                 std::task::Poll::Ready(None)
             }
             std::task::Poll::Ready(Some(Err(e))) => std::task::Poll::Ready(Some(Err(e))),
@@ -1244,17 +1136,7 @@ impl<S> Drop for UsageTap<S> {
 struct UsageTap<S> {
     inner: S,
     metrics: Arc<Metrics>,
-    carry: String,
-    /// 跨 chunk UTF-8 重组用的原始字节累加器。上游 `bytes_stream()` 可把一个多
-    /// 字节 UTF-8 码点拆到两个 chunk 里（罕见——NVIDIA SSE 多为 ASCII，但
-    /// `data:` payload 内的用户可见内容 / 工具名可能带多字节字符）。`from_utf8(chunk)`
-    /// 会在部分 chunk 上失败，`feed` 会 `return`，把整个 chunk 从 `carry` 丢
-    /// 掉——于是跨边界的行永远到不了 `classify_json_line`，本流的 usage /
-    /// `saw_choices` 标志会被少算。我们改为在这里累加原始字节，并剥离最长*有效*
-    /// UTF-8 前缀（`Utf8Error::valid_up_to`），把任何部分尾码点留在缓冲里等下
-    /// 一次 feed。这仅用于 metric / 诊断恢复——`poll_next` 仍把原始 chunk 逐字
-    /// 转发给客户端，故客户端字节从不被影响。
-    feed_buf: Vec<u8>,
+    lines: crate::protocol::Lines,
     sse: Option<SseOutcome>,
     timing: Option<StreamTiming>,
     usage: Option<Usage>,
@@ -1276,37 +1158,15 @@ where
     S: Stream<Item = Result<Bytes, std::io::Error>> + Unpin + Send,
 {
     fn feed(&mut self, chunk: &Bytes) {
-        self.feed_buf.extend_from_slice(chunk);
-        // 从原始累加器剥离最长有效 UTF-8 前缀；任何尾部残码点留在
-        // `feed_buf` 里等下一 chunk 补全。（`from_utf8` 的 err 带 `valid_up_to`，
-        // 我们据此免费拿到切分点；字节切片情形仅在非法序列触发，而非 EOF 处的
-        // 部分尾——后者由 `flush_trailing` 处理。）
-        let (text, consumed) = match std::str::from_utf8(&self.feed_buf) {
-            Ok(s) => (s, self.feed_buf.len()),
-            Err(e) => {
-                let up = e.valid_up_to();
-                if up == 0 {
-                    // 整个缓冲至今都是非 UTF-8 序列（例如上游 gzipped body）。
-                    // 不再持续累加；否则若整流都看不见合法 UTF-8，会把整个 body
-                    // 都常驻内存。清空。
-                    self.feed_buf.clear();
-                    return;
+        let mut lines = std::mem::take(&mut self.lines);
+        lines.feed(chunk, |line, complete| {
+            if complete {
+                if let Ok(text) = std::str::from_utf8(line) {
+                    self.classify_json_line(text);
                 }
-                let text = std::str::from_utf8(&self.feed_buf[..up])
-                    .expect("valid_up_to bytes are valid UTF-8");
-                (text, up)
             }
-        };
-        self.carry.push_str(text);
-        // 把剩余的部分尾留在字节缓冲里；本函数余下部分只 inspect `carry` 的完整
-        // 行，故尾部残字节天然在此等待。
-        self.feed_buf.drain(..consumed);
-        // 处理每个完整行（以 '\n' 结尾）；把尾部的不完整行（若有）留在 `carry`
-        // 里等下一 chunk。
-        while let Some(nl) = self.carry.find('\n') {
-            let line: String = self.carry.drain(..=nl).collect();
-            self.classify_json_line(&line);
-        }
+        });
+        self.lines = lines;
     }
 
     /// 把单行（带或不带尾换行）作为 JSON payload 解析，剥离 SSE `data:` 前缀。
@@ -1377,19 +1237,10 @@ where
     /// JSON 对象；若从不 flush 它，`saw_choices` 会一直 false，诊断会每个非流
     /// 式请求都误报。
     fn flush_trailing(&mut self) {
-        // UTF-8 重组缓冲里残留的任何字节（一个最终的部分码点，或一个 EOF 而无
-        // 最终换行）也需要成为候选行——尽力而为用 U+FFFD 替换非法字节而非丢弃。
-        // true EOF 处的部分码点对 `classify_json_line` 无害（JSON 反正也解析
-        // 失败），但一个缓冲中的非流式 body 其最终 chunk 结束于码点中间，若不
-        // 处理就会丢失。
-        if !self.feed_buf.is_empty() {
-            let rest = String::from_utf8_lossy(&self.feed_buf).into_owned();
-            self.carry.push_str(&rest);
-            self.feed_buf.clear();
-        }
-        if !self.carry.is_empty() {
-            let rest: String = std::mem::take(&mut self.carry);
-            self.classify_json_line(&rest);
+        if let Some(line) = self.lines.finish() {
+            if let Ok(text) = std::str::from_utf8(&line) {
+                self.classify_json_line(text);
+            }
         }
     }
 }
@@ -1816,9 +1667,23 @@ impl Proxy {
         body: bytes::Bytes,
         _remote: Option<std::net::SocketAddr>,
     ) -> Result<warp::reply::Response, Rejection> {
+        self.handle_request_with_query(path, method, headers, body, String::new())
+            .await
+    }
+
+    pub(crate) async fn handle_request_with_query(
+        &self,
+        path: String,
+        method: warp::http::Method,
+        headers: warp::http::HeaderMap,
+        body: Bytes,
+        query: String,
+    ) -> Result<warp::reply::Response, Rejection> {
         let start = std::time::Instant::now();
         self.metrics.inc_request();
-        let result = self.forward(path, method, headers, body, start).await;
+        let result = self
+            .forward(path, method, headers, body, &query, start)
+            .await;
         if result.as_ref().is_ok_and(|r| r.status().is_success()) {
             self.metrics.inc_success();
         } else {
@@ -1834,6 +1699,7 @@ impl Proxy {
         method: warp::http::Method,
         headers: warp::http::HeaderMap,
         body: Bytes,
+        query: &str,
         start: std::time::Instant,
     ) -> Result<warp::reply::Response, Rejection> {
         // ── 显式拒绝不支持的 API 形态 ────────────────────────────────────
@@ -2051,51 +1917,6 @@ impl Proxy {
                 }
             }
 
-            // 对 `empty_shell_pre_clamp_max_tokens` 中列出的模型，在*首次*上游尝
-            // 试前预 clamp max_tokens。当 `prompt + max_tokens` 超过模型剩余上下文
-            // 预算时，NVIDIA 的 GLM 类模型会返回一个 HTTP 200 "空壳" body
-            //（choices:[]、usage:null——没有推理发生），而不是一个干净的 400。在请
-            // 求发出前 clamp `max_tokens` 使预算放得下、推理真正发生，而不是烧一个往
-            // 返到必然的空壳再重试。
-            //
-            // 这对*每个*请求都运行——含流式。failure.log 中看到的流式空壳与 400
-            // "context length exceeded" 都来自 max_tokens（64000+）在 ~100K token 的
-            // prompt 被计入后没给输出留出空间的流式请求；入口处预 clamp 关闭了那条
-            // 路径。post-shell 重试 clamp（`handle_empty_shell_failure`）仍作为兜底，
-            // 针对尽管如此仍然空壳的请求。
-            if let Some(target) = obj
-                .get("model")
-                .and_then(|m| m.as_str())
-                .and_then(|m| self.empty_shell_pre_clamp_max_tokens.get(m).copied())
-            {
-                let current = obj.get("max_tokens").and_then(|n| match n {
-                    serde_json::Value::Number(num) => num.as_u64(),
-                    serde_json::Value::String(s) => s.parse::<u64>().ok(),
-                    _ => None,
-                });
-                if let Some(cur) = current {
-                    // `>=`（而非 `>`）：当 cur == target 时请求仍在上限，对 GLM 类
-                    // 模型该上限等于 NVIDIA 在算入大 prompt 后剩下的剩余上下文预算
-                    //——因此即便 cur==target 也无输出空间并空壳。在达到上限或以上
-                    // 时 clamp，使主导情形（客户端发刚好等于上限的值，如
-                    // max_tokens=32000）在首次尝试即被捕获、而不发出去空壳。
-                    // failure.log 显示 216/216 首次尝试空壳都带 max_tokens == 已配置
-                    // 的 32000 target，即严格 `>` 在它们身上从不触发。
-                    if cur >= target {
-                        debug!(
-                            client_req_id = %client_req_id,
-                            max_tokens_before = cur,
-                            max_tokens_after = target,
-                            "预 clamp max_tokens 以适配模型上下文预算",
-                        );
-                        obj.insert(
-                            "max_tokens".to_string(),
-                            serde_json::Value::Number(serde_json::Number::from(target)),
-                        );
-                    }
-                }
-            }
-
             // stream_options.include_usage 注入（流式 token 用量）：NVIDIA/OpenAI 带
             // 请求里 `stream_options.include_usage: true` 时才在 SSE 流末尾 emit
             // `usage`。注入它使我们的流式请求 token 指标被填充，但绝不覆盖客户端已
@@ -2170,22 +1991,7 @@ impl Proxy {
             }
         }
 
-        // 重新序列化（可能改写过的）body。若原始 body 非 JSON，回退到原始字节不动——
-        // 此处非 JSON body 罕见，原样转发。
-        let body_bytes: bytes::Bytes = match &body_value {
-            Some(v) => serde_json::to_vec(v)
-                .map(bytes::Bytes::from)
-                .unwrap_or_else(|_| body.clone()),
-            None => body.clone(),
-        };
-
-        // M-tier：body_summary 从**规范化后**的 `body_value` 重算（原始诊断用的
-        // `_body_summary_pre_normalize` 仅作上下文参考、不出日志）。这样
-        // failure.log / 日志记录的 `max_tokens`、`model` 别名重写、`stream` 等
-        // 都是 NVIDIA 上游实际收到、并以其为准做失败归因时的字段——而非客户端
-        // 原始未改写的值（避免「NVIDIA 在 max_tokens=8192 上空壳了」与日志里写
-        // 「max_tokens=100000」时产生误判根源）。
-        let body_summary = body_summary(&body_value);
+        let (body_bytes, body_summary) = self.encode_target(&mut body_value, body);
 
         // 提取 `model` 用于日志。优先取（可能改写过的）值，使日志显示 NVIDIA 实际看到
         // 的名字。
@@ -2278,6 +2084,7 @@ impl Proxy {
         self.dispatch(dispatch::Request {
             method: &method,
             url: &url,
+            query,
             headers: &headers,
             body: body_bytes,
             streaming: is_streaming,
@@ -2339,8 +2146,14 @@ impl Proxy {
             body_summary = %body_summary,
             "上游尝试开始"
         );
+        // 路由、诊断和日志始终使用无查询串的 URL。
+        let request_url = if req.query.is_empty() {
+            std::borrow::Cow::Borrowed(url)
+        } else {
+            std::borrow::Cow::Owned(format!("{url}?{}", req.query))
+        };
         let req_builder = self.build_upstream_request(
-            url,
+            &request_url,
             method,
             headers,
             request_body,
@@ -2350,6 +2163,15 @@ impl Proxy {
         );
         let label = self.metrics_model(model);
         let sent = std::time::Instant::now();
+        if key_handle.revoked() {
+            return Ok(AttemptResponse::Done(dispatch::failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "key_removed",
+                "Key removed before dispatch",
+                client_req_id,
+                Some(1),
+            )));
+        }
         let send = req_builder.send();
         let seconds = self
             .routing
@@ -2388,7 +2210,7 @@ impl Proxy {
         }
         .map_err(|err| {
             self.metrics.models.record(label, Event::NoHeaders);
-            AttemptError::Network(err, sent.elapsed())
+            AttemptError::Network(err.without_url(), sent.elapsed())
         })?;
         self.metrics.models.record(
             label,
@@ -2460,27 +2282,20 @@ impl Proxy {
             });
         }
 
-        // 非成功路径仍缓冲 body——我们需要字节做分类（Retry-After 解析、
-        // error.code coerce、token 统计、failure.log）。错误是短 JSON，故缓冲其开销
-        // 低、且不延长 worker 存活（错误会尽快释放）。
-        let body_bytes = resp.bytes().await.map_err(AttemptError::BodyRead)?;
-
-        // `resp.headers()` 在 `resp.bytes()` 消费 `resp` 后已不可访问；此处从克隆的
-        // `resp_headers` 快照一次性解析 Retry-After，以供所有 401/429/403 分支复用。
-        // HTTP/RFC 7231 允许 Retry-After 取两种语法：*delta-seconds*（整数，可带
-        // 小数，如 `120` / `120.5`）或 *HTTP-date*（IMF-fixdate，如
-        // `Sun, 06 Nov 1994 08:49:37 GMT`）。旧实现只 `s.parse::<u64>()`，对 date
-        // 形式一律得 `None`→按"无 Retry-After"处理，等于无视上游给的精确恢复
-        // 边界、提前重试。现在按三种语法依次回退：纯整数 → 小数秒（向上取整，
-        // 保守）→ HTTP-date（与本地时钟的差，到 0 则 floor 1s 以免冷却成 0）。
-        let retry_after: Option<u64> = resp_headers
-            .iter()
-            .find(|(k, _)| k == req_header::RETRY_AFTER.as_str())
-            .and_then(|(_, v)| std::str::from_utf8(v).ok())
-            .map(|s| s.trim())
+        // 先记录上游等待指令。即使错误体被截断或读取超时，冷却也必须生效。
+        let retry_after = resp
+            .headers()
+            .get(req_header::RETRY_AFTER)
+            .and_then(|h| h.to_str().ok())
             .and_then(parse_retry_after);
+        let wait = retry_after
+            .filter(|_| matches!(status.as_u16(), 401 | 403 | 429) || status.is_server_error());
+        let cooldown = wait.is_some() || matches!(status.as_u16(), 403 | 429);
+        if cooldown {
+            warn!(key = %mask_key(&key_str), %status, retry_after = ?wait, "上游错误，冷却密钥");
+            self.key_pool.mark_bad(&key_str, wait).await;
+        }
 
-        // 从此起 status 为非成功（成功路径已在上方返回）。
         if matches!(
             status,
             StatusCode::GATEWAY_TIMEOUT | StatusCode::SERVICE_UNAVAILABLE
@@ -2488,6 +2303,30 @@ impl Proxy {
         {
             self.metrics.inc_circuit_breaker_triggered();
         }
+        let mut body = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(chunk) if body.len() + chunk.len() <= 2 * 1024 * 1024 => {
+                    body.extend_from_slice(&chunk)
+                }
+                Err(e) if !cooldown && retry_after.is_none() => {
+                    return Err(AttemptError::BodyRead(e.without_url()))
+                }
+                _ => {
+                    // 不透传截断内容，保留上游状态及等待时间，不触发重放。
+                    self.metrics.inc_network_errors_total(label, "body_read");
+                    return Ok(AttemptResponse::Done(dispatch::failure(
+                        status,
+                        "upstream_error_body",
+                        "Upstream error body incomplete or too large",
+                        client_req_id,
+                        retry_after,
+                    )));
+                }
+            }
+        }
+        let body_bytes = Bytes::from(body);
         let classification = crate::catalog::classify(status, &body_bytes);
         if classification == "degraded" {
             self.metrics.models.record(label, Event::Degraded);
@@ -2500,13 +2339,7 @@ impl Proxy {
                 retired.insert(model.to_owned(), std::time::Instant::now());
             }
         }
-        // 明确的等待时间优先于换钥、模型切换和本地退避策略。
-        if let Some(delay) = retry_after
-            .filter(|_| matches!(status.as_u16(), 401 | 403 | 429) || status.is_server_error())
-        {
-            warn!(key = %mask_key(&key_str), %status, retry_after = delay, "上游要求等待，冷却密钥");
-            self.key_pool.mark_bad(&key_str, Some(delay)).await;
-        } else if status == StatusCode::UNAUTHORIZED {
+        if wait.is_none() && status == StatusCode::UNAUTHORIZED {
             self.key_pool
                 .mark_failure(&key_str, self.retry_config.auth_fail_threshold)
                 .await;
@@ -2514,10 +2347,12 @@ impl Proxy {
                 return Ok(AttemptResponse::Retry);
             }
             warn!(key = %mask_key(&key_str), "重试预算耗尽，透传 401");
-        } else if matches!(
-            status,
-            StatusCode::INTERNAL_SERVER_ERROR | StatusCode::SERVICE_UNAVAILABLE
-        ) {
+        } else if wait.is_none()
+            && matches!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR | StatusCode::SERVICE_UNAVAILABLE
+            )
+        {
             let retry_enabled = if status == StatusCode::SERVICE_UNAVAILABLE {
                 self.retry_on_503
             } else {
@@ -2533,19 +2368,12 @@ impl Proxy {
                 }
                 warn!(%client_req_id, "503 重试前健康探测失败，透传 503");
             }
-        } else if matches!(
-            status,
-            StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN
-        ) {
-            // 无等待指令的 429/403 使用短冷却，避免计入连续认证失败阈值。
-            if status == StatusCode::FORBIDDEN
-                && std::str::from_utf8(&body_bytes)
-                    .is_ok_and(|body| body.contains("Authorization failed"))
-            {
-                self.metrics.inc_key_403_auth_cooldown();
-            }
-            warn!(key = %mask_key(&key_str), %status, "上游未给出等待时间，应用本地冷却");
-            self.key_pool.mark_bad(&key_str, None).await;
+        } else if wait.is_none()
+            && status == StatusCode::FORBIDDEN
+            && std::str::from_utf8(&body_bytes)
+                .is_ok_and(|body| body.contains("Authorization failed"))
+        {
+            self.metrics.inc_key_403_auth_cooldown();
         }
 
         // ── 结构化失败日志（failure.log JSONL）──────────────────────────
@@ -2659,22 +2487,25 @@ impl Proxy {
         // coerce_sse_chunk 的盲区）。再由下游 UsageTap 计 usage / 诊断。两层 tap 正交。
         let upstream = upstream.map(|r| {
             r.map_err(|e| {
+                let e = e.without_url();
                 warn!("透传流读取错误: {}", e);
                 std::io::Error::other(e.to_string())
             })
         });
         let forwarded: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + Sync>> =
-            Box::pin(CoerceSseTap {
-                inner: upstream,
-                feed_buf: Vec::new(),
-                carry: String::new(),
-            });
+            if timing.is_some() {
+                Box::pin(CoerceSseTap {
+                    inner: upstream,
+                    lines: Default::default(),
+                })
+            } else {
+                Box::pin(upstream)
+            };
         let tapped: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + Sync>> =
             Box::pin(UsageTap {
                 inner: forwarded,
                 metrics: self.metrics.clone(),
-                carry: String::new(),
-                feed_buf: Vec::new(),
+                lines: Default::default(),
                 sse: timing.is_some().then_some(SseOutcome::Interrupted),
                 timing,
                 usage: None,
@@ -2724,7 +2555,7 @@ impl Proxy {
 
         while let Some(chunk_res) = upstream.next().await {
             // 尚未发送响应头，读取失败可安全地返回 502。
-            let chunk = chunk_res.map_err(AttemptError::BodyRead)?;
+            let chunk = chunk_res.map_err(|e| AttemptError::BodyRead(e.without_url()))?;
             buf.extend_from_slice(&chunk);
             // JSON 对象一定以 `}` 结尾——仅当缓冲尾部出现 `}` 时才尝试整段解析，
             // 否则继续读。此前每个 chunk 都对至多 64 KiB 的缓冲做一次全解析，
@@ -2784,19 +2615,12 @@ impl Proxy {
             }
         }
 
-        // 落入透传：把缓冲前缀 prepend 到剩余上游流。这与 `handle_passthrough_stream`
-        // 保持逐字节一致（未发生合成），*包括*把前缀也做强转——否则一个落在 peek
-        // 前缀内的 `data: {"error":{"code":400}}` 事件会在此被未 coerce 转发，而纯
-        // 透传路径会 coerce 每行。流的前几个 chunk 恰是 NVIDIA 易于外抛错误事件之处，
-        // 跳过强转会重新引入该 coerce 存在所防的数值 `code` 422。
-        //
-        // 把前缀作为 CoerceSseTap 的首个 chunk 喂入，从而让「前缀尾残行 ↔ rest 首
-        // chunk 头」的跨边界 `data:` 行也被重拼强转——这正是 S4 修复点。统一走 tap
-        // 后，纯透传路径与 peek 落入路径的强转语义完全一致。
+        // 普通 JSON / 二进制块直接交付，不等待 SSE 换行。
         let prefix = Bytes::from(buf);
         let req_id_owned = client_req_id.to_string();
         let rest_mapped = upstream.map(move |r| {
             r.map_err(|e| {
+                let e = e.without_url();
                 warn!(client_req_id = %req_id_owned, "透传流读取错误: {}", e);
                 std::io::Error::other(e.to_string())
             })
@@ -2805,19 +2629,11 @@ impl Proxy {
             let head = futures_util::stream::iter(vec![Ok(prefix)]);
             Box::pin(head.chain(rest_mapped))
         };
-        let pref: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + Sync>> =
-            Box::pin(CoerceSseTap {
-                inner: prefixed,
-                feed_buf: Vec::new(),
-                carry: String::new(),
-            });
-
         let tapped: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + Sync>> =
             Box::pin(UsageTap {
-                inner: pref,
+                inner: prefixed,
                 metrics: self.metrics.clone(),
-                carry: String::new(),
-                feed_buf: Vec::new(),
+                lines: Default::default(),
                 sse: None,
                 timing: None,
                 usage: None,
@@ -2946,12 +2762,7 @@ mod proxy_integration_tests {
 
     use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
 
-    use crate::config::default_empty_shell_pre_clamp_max_tokens;
-    use crate::config::default_request_max_prompt_tokens;
-    use crate::config::{
-        AuthConfig, Config, CooldownConfig, HealthCheckConfig, ObservabilityConfig,
-        RateLimiterConfig, RetryConfig,
-    };
+    use crate::config::{Config, RetryConfig};
     use crate::key_pool::KeyPool;
     use crate::metrics::Metrics;
     use crate::proxy::{InFlightGuard, NetworkBreaker};
@@ -3023,81 +2834,28 @@ mod proxy_integration_tests {
                 std::env::set_var("FAILURE_LOG_DISABLE", "1");
             }
         });
-        Config {
-            listen_addr: "127.0.0.1:0".to_string(),
-            base_url: base_url.to_string(),
-            keys: vec!["fake-key".to_string()],
-            rate_limiter: RateLimiterConfig {
-                qps_per_key: 1000.0,
-                burst: 1000,
-                token_wait_ms: 0,
-                ..Default::default()
-            },
-            cooldown: CooldownConfig {
-                base_seconds: 1,
-                max_seconds: 2,
-                scan_interval_seconds: 5,
-            },
-            health_check: HealthCheckConfig {
-                interval_seconds: 30,
-                timeout_seconds: 5,
-                max_consecutive_failures: 3,
-            },
-            observability: ObservabilityConfig {
-                enable_metrics: false,
-                metrics_path: "/metrics".to_string(),
-                log_level: "info".to_string(),
-            },
-            request_timeout_seconds: request_timeout,
-            request_timeout_streaming_seconds: 0,
-            retry: RetryConfig {
-                max_retries,
-                backoff_base_ms: 100,
-                backoff_max_ms: 2000,
-                auth_fail_threshold: 3,
-                max_key_switches: 3,
-            },
-            model_aliases: std::collections::HashMap::new(),
-            model_fallbacks: Default::default(),
-            model_capabilities: Default::default(),
-            model_fallback_timeout_seconds: 0,
-            model_header_timeout_seconds: Default::default(),
-            alias_fallback_timeout_seconds: Default::default(),
-            slow_model: None,
-            scheduled_probe: None,
-            allow_local_base_url: false,
-            auth: AuthConfig::default(),
-            inject_stream_usage: true,
-            synthesize_empty_choices: true,
-            retry_on_empty_shell: true,
-            empty_shell_retry_max_tokens: 8192,
-            empty_shell_retry_attempts: 1,
-            empty_shell_probe_before_retry: false, // Disable probe for tests
-            circuit_breaker_threshold: 3,
-            circuit_breaker_per_model: true,
-            retry_on_503: true,
-            probe_before_503_retry: false, // Disable probe for tests
-            retry_on_500: true,
-            empty_shell_retry_backoff_base_ms: 500,
-            empty_shell_retry_backoff_max_ms: 5000,
-            empty_shell_pre_clamp_max_tokens: default_empty_shell_pre_clamp_max_tokens(),
-            empty_shell_no_retry_prompt_tokens: 90000,
-            request_max_prompt_tokens: default_request_max_prompt_tokens(),
-            request_max_prompt_tokens_per_model: std::collections::HashMap::new(),
-            est_image_token_cost: 1500,
-            est_audio_token_per_kb: 16,
-            est_audio_token_cap: 10000,
-            est_unknown_part_token_cap: 2000,
-            max_tokens_max: 100_000,
-            concurrency_limit_per_model: std::collections::HashMap::new(),
-            concurrency_queue_timeout_ms: 5000,
-            upstream_connect_timeout_secs: 5,
-            upstream_pool_idle_timeout_secs: 90,
-            retry_jitter_ms: 100,
-            network_breaker_threshold: crate::config::default_network_breaker_threshold(),
-            network_breaker_window_secs: crate::config::default_network_breaker_window_secs(),
-            request_body_max_bytes: crate::config::default_request_body_max_bytes(),
-        }
+        let mut cfg = crate::config::test_defaults();
+        cfg.listen_addr = "127.0.0.1:0".into();
+        cfg.base_url = base_url.into();
+        cfg.keys = vec!["fake-key".into()];
+        cfg.rate_limiter.qps_per_key = 1000.0;
+        cfg.rate_limiter.burst = 1000;
+        cfg.rate_limiter.token_wait_ms = 0;
+        cfg.cooldown.base_seconds = 1;
+        cfg.cooldown.max_seconds = 2;
+        cfg.observability.enable_metrics = false;
+        cfg.request_timeout_seconds = request_timeout;
+        cfg.retry = RetryConfig {
+            max_retries,
+            backoff_base_ms: 100,
+            backoff_max_ms: 2000,
+            auth_fail_threshold: 3,
+            max_key_switches: 3,
+        };
+        cfg.empty_shell_retry_attempts = 1;
+        cfg.empty_shell_probe_before_retry = false;
+        cfg.probe_before_503_retry = false;
+        cfg
     }
 
     async fn start_proxy(config: Config) -> SocketAddr {
@@ -4221,6 +3979,44 @@ mod proxy_integration_tests {
         );
     }
 
+    #[test]
+    fn sse_preserves_byte_boundaries_and_crlf_when_rewriting() {
+        let input = "data: {\"text\":\"你好🌏\"}\r\n\r\ndata: {\"error\":{\"code\":400}}\r\n\r\ndata: [DONE]";
+        let expected = input.replace(":400", ":\"400\"");
+        for size in 1..=input.len() {
+            let mut tap = super::CoerceSseTap {
+                inner: (),
+                lines: Default::default(),
+            };
+            let mut output = Vec::new();
+            for chunk in input.as_bytes().chunks(size) {
+                output.extend_from_slice(&tap.feed(&bytes::Bytes::copy_from_slice(chunk)));
+            }
+            output.extend_from_slice(&tap.flush_trailing().unwrap());
+            assert_eq!(output, expected.as_bytes(), "chunk size {size}");
+            assert!(tap.flush_trailing().is_none());
+        }
+    }
+
+    #[test]
+    fn oversize_and_invalid_lines_pass_through_and_parser_recovers() {
+        let mut tap = super::CoerceSseTap {
+            inner: (),
+            lines: Default::default(),
+        };
+        let prefix = bytes::Bytes::from(vec![b'a'; 2 * 1024 * 1024]);
+        assert!(tap.feed(&prefix).is_empty());
+        let overflow = tap.feed(&bytes::Bytes::from_static(b"x"));
+        assert_eq!(&overflow[..prefix.len()], prefix.as_ref());
+        assert_eq!(overflow.last(), Some(&b'x'));
+        let rest = bytes::Bytes::from_static(b"data: {\"error\":{\"code\":400}}\n\xff\n");
+        assert_eq!(tap.feed(&rest), rest);
+        let next = bytes::Bytes::from_static(b"data: {\"error\":{\"code\":400}}\n");
+        assert_eq!(tap.feed(&next), "data: {\"error\":{\"code\":\"400\"}}\n");
+        tap.feed(&bytes::Bytes::from_static(b"\xe4\xbd"));
+        assert_eq!(tap.flush_trailing().unwrap().as_ref(), b"\xe4\xbd");
+    }
+
     #[tokio::test]
     async fn coerce_sse_tap_reassembles_data_line_split_across_chunks() {
         // S4：一个数值 `error.code` 事件被拆到两个 chunk 边界上——前半截缺尾 `\n`，
@@ -4236,8 +4032,7 @@ mod proxy_integration_tests {
         let stream = futures_util::stream::iter(chunks);
         let mut tap = super::CoerceSseTap {
             inner: stream,
-            feed_buf: Vec::new(),
-            carry: String::new(),
+            lines: Default::default(),
         };
         let mut collected = Vec::new();
         use futures_util::StreamExt;
@@ -4267,8 +4062,7 @@ mod proxy_integration_tests {
         let stream = futures_util::stream::iter(chunks);
         let mut tap = super::CoerceSseTap {
             inner: stream,
-            feed_buf: Vec::new(),
-            carry: String::new(),
+            lines: Default::default(),
         };
         let mut collected = Vec::new();
         use futures_util::StreamExt;
@@ -4292,8 +4086,7 @@ mod proxy_integration_tests {
         let stream = futures_util::stream::iter(chunks);
         let mut tap = super::CoerceSseTap {
             inner: stream,
-            feed_buf: Vec::new(),
-            carry: String::new(),
+            lines: Default::default(),
         };
         let mut collected = Vec::new();
         use futures_util::StreamExt;
@@ -5432,8 +5225,7 @@ mod usage_accounting_tests {
                         .map(|b| Ok(Bytes::copy_from_slice(b))),
                 ),
                 metrics: Arc::new(Metrics::new()),
-                carry: String::new(),
-                feed_buf: Vec::new(),
+                lines: Default::default(),
                 timing: None,
                 sse: Some(SseOutcome::Interrupted),
                 usage: None,
@@ -5459,8 +5251,7 @@ mod usage_accounting_tests {
         let mut tap = UsageTap {
             inner: futures_util::stream::empty(),
             metrics: Arc::new(Metrics::new()),
-            carry: String::new(),
-            feed_buf: Vec::new(),
+            lines: Default::default(),
             sse: None,
             timing: None,
             usage: None,
@@ -5498,8 +5289,7 @@ mod usage_accounting_tests {
         let mut tap = UsageTap {
             inner: futures_util::stream::empty(),
             metrics: Arc::new(Metrics::new()),
-            carry: String::new(),
-            feed_buf: Vec::new(),
+            lines: Default::default(),
             sse: None,
             timing: None,
             usage: None,
@@ -5549,8 +5339,7 @@ mod usage_accounting_tests {
         let mut tap = UsageTap {
             inner: futures_util::stream::empty(),
             metrics: Arc::new(Metrics::new()),
-            carry: String::new(),
-            feed_buf: Vec::new(),
+            lines: Default::default(),
             sse: None,
             timing: None,
             usage: None,

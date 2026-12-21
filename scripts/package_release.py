@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import tomllib
 
+import demo
+
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "nvidia-key-proxy"
 
@@ -53,6 +55,7 @@ def main():
         run("--validate")
         if json.loads(run("--explain-route", "qwen-fast", "--json"))["order"] != ["qwen/qwen4-35b-a3b"]:
             raise SystemExit("Unexpected sample routing")
+        demo.run(binary=package / exe)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     (output / (archive.name + ".sha256")).write_bytes(f"{digest}  {archive.name}\n".encode())
     print(f"PASS  {archive.name}  {digest}")

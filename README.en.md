@@ -78,8 +78,9 @@ The next command sends up to two real requests using synthetic inputs. Select an
 
 ## Operations
 
+- A catalog 429 or `Retry-After` pauses inference probes for this run. If any requested probe is skipped, the CLI exits with code 1 and reports `complete=false` and `ok=false`.
 - Open the [dashboard](http://127.0.0.1:8888/dashboard) or scrape `/metrics`. Dashboard data requires the admin token when configured, then the front-door token when enabled. Without either, access is restricted to a loopback listener and local connections.
-- With a backup configured, set `alias_fallback_timeout_seconds = { "my-chat" = 30 }` at the top of the file to shorten just that alias’s primary header wait. Explicit positive model deadlines still apply. Use `--explain-route` to check the effective window.
+- With a backup configured, set `alias_fallback_timeout_seconds = { "my-chat" = 30 }` at the top of the file to shorten just that alias’s primary header wait. Retired backups and backups blocked on every active key do not trigger early cutover. Explicit positive model deadlines still apply. Use `--explain-route` to check the effective window.
 - Optional `[slow_model]` settings in the sample let repeated slow headers temporarily route traffic to a compatible backup. After cooldown one normal request tests recovery. No extra probe is needed.
 - The dashboard shows five-second median latency trends for headers and first text. Optional `[scheduled_probe]` sends one synthetic streaming chat per interval, cycling through the specified upstream IDs. It consumes quota, shares the proxy’s limits and is disabled by default.
 - For slow responses, run a `stream` probe with `--model my-chat --json`. Compare `headers_ms`, `first_reasoning_ms` and `first_text_ms` from the same request. Retry with `--probe-reasoning-effort low` to compare GLM settings. Each run uses one inference and leaves proxy defaults unchanged.
@@ -88,6 +89,7 @@ The next command sends up to two real requests using synthetic inputs. Select an
 - HTTP 2xx and SSE outcomes are counted separately. Check `proxy_sse_outcomes_total` for completion markers, upstream errors, unconfirmed endings and interruptions. Reducing a concurrency cap counts streams already in progress. Explicit upstream cooldowns can exceed `cooldown.max_seconds`.
 - Click a model on the dashboard for rolling 10-minute latency percentiles, stream outcomes and failover reasons. Set `model_header_timeout_seconds` by real model ID to override the header deadline, including for the final target.
 - To share a budget across keys, set `qps_total` and `burst_total` under `[rate_limiter]`. Optional named groups use 1-based key positions in the effective key list. Limits are local to the server process.
+- Both streaming and non-streaming responses use the applicable request timeout as an idle limit between reads. Removing a key wakes waiting requests so they can select another key. Existing streams continue.
 - Save changes to aliases, keys, fallbacks, capability declarations, limits and timeouts to reload them within roughly two seconds. Invalid updates retain the last accepted configuration. Restart after changing authentication, listener or upstream address.
 - Keep credentials and logs out of Git. Enable authentication and provide TLS before sharing the service. Key state is local to one process. Separate instances cannot coordinate an account-wide budget.
 
