@@ -479,7 +479,7 @@ impl TokenBucket {
     /// 尝试消费 `tokens` 个令牌，等待直到令牌足够。仅为兼容旧测试而保留；
     /// 生产代码应优先使用 `try_consume` / `consume_with_timeout`，避免无限等待。
     #[deprecated = "使用 try_consume 或 consume_with_timeout 以支持超时换 key"]
-    pub async fn consume(&self, tokens: f64) -> Result<(), ()> {
+    pub async fn consume(&self, tokens: f64) -> Result<(), ConsumeError> {
         if tokens <= 0.0 {
             return Ok(());
         }
