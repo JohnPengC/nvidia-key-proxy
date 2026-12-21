@@ -14,7 +14,7 @@ export NVIDIA_CONFIG_PATH="$PWD/config.toml"
 
 第一条检查命令只查询目录。第二条按不同目标依次进行真实对话，使用第一把密钥，每个目标最多生成 128 个 token。它不会测完所有密钥，且需要实际推理额度。目录中的 `listed` 仅说明发现了模型。确认 `probe=ok` 后，再按应用需要验证中文长上下文、SSE 结束事件及工具调用参数。迁移时检查原别名的提示上限和并发设置。在面板确认配置版本更新。
 
-使用示例配置时，`my-chat` 先请求 GLM，`qwen-fast` 直接请求 Qwen。已有配置可在现有 `[model_aliases]` 表中加入 `"qwen-fast" = "qwen/qwen4-35b-a3b"`，保留原来的别名与备用链。用 `--explain-route qwen-fast` 检查实际路由。
+使用示例配置时，`my-chat` 和 `my-reasoning` 先请求 GLM，`qwen-fast` 直接请求 Qwen。按[备用配置](../README.md#启用备用模型)启用两张表后，前两个别名分别等待主模型响应头 30 秒和 180 秒。已有配置可在现有 `[model_aliases]` 表中加入 `"qwen-fast" = "qwen/qwen4-35b-a3b"`，保留原来的别名与备用链。用 `--explain-route qwen-fast` 检查实际路由。
 
 用 `--explain-route my-chat --requires tools,streaming` 预览候选顺序。要检测特定模型，使用 `--check-config --probe --model my-chat --checks stream,tools --max-probe-requests 2 --json`，详见[兼容性与路由验证](nvidia-roadmap.md)。
 

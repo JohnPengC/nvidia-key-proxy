@@ -21,11 +21,12 @@ model_fallback_timeout_seconds = 180
 
 ### 按别名设置等待窗口
 
-先启用上面的备用链。在文件末尾加入下表，键必须是指向带备用链主模型的现有别名。
+先启用上面的备用链。在文件末尾加入下表，键必须是指向带备用链主模型的现有别名。旧配置中如未添加 `my-reasoning`，可先在 `[model_aliases]` 中将它指向 GLM，或省略对应的窗口设置。
 
 ```toml
 [alias_fallback_timeout_seconds]
 "my-chat" = 30
+"my-reasoning" = 180
 ```
 
 该值仅作用于主模型，须有兼容备用和剩余重试预算。未配置别名时，优先使用目标的 `model_header_timeout_seconds`，缺省才使用全局切换窗口。设置别名窗口后，它取代全局值。若目标还有正数硬时限，取两者中更短的正数。别名值 0 取消该别名的切换计时，目标硬时限和请求总时限依然有效。可用 `--explain-route my-chat --requires tools,streaming` 检查。

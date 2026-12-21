@@ -364,13 +364,22 @@ async fn probe_reports_stage_when_headers_are_missing() {
 async fn example_routes_qwen_fast_directly_even_with_glm_failover() {
     let glm = "z-ai/glm-5.3-flash";
     let qwen = "qwen/qwen4-35b-a3b";
-    let sample = format!(
-        "{}\n[model_fallbacks]\n\"{glm}\"=[\"{qwen}\"]\n",
-        include_str!("../config.toml.example")
-    );
-    for (alias, expected) in [
-        ("qwen-fast", json!([qwen])),
-        ("my-chat", json!([glm, qwen])),
+    // Enable the two opt-in tables exactly as documented in the quick start.
+    let tables = include_str!("../README.md")
+        .split("## 启用备用模型")
+        .nth(1)
+        .unwrap()
+        .split("```toml")
+        .nth(1)
+        .unwrap()
+        .split("```")
+        .next()
+        .unwrap();
+    let sample = format!("{}\n{tables}", include_str!("../config.toml.example"));
+    for (alias, expected, seconds) in [
+        ("qwen-fast", json!([qwen]), 0),
+        ("my-chat", json!([glm, qwen]), 30),
+        ("my-reasoning", json!([glm, qwen]), 180),
     ] {
         let out = cli(&sample, &["--explain-route", alias, "--json"], false).await;
         assert!(
@@ -378,10 +387,9 @@ async fn example_routes_qwen_fast_directly_even_with_glm_failover() {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(
-            serde_json::from_slice::<Value>(&out.stdout).unwrap()["order"],
-            expected
-        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["order"], expected);
+        assert_eq!(report["targets"][0]["header_timeout_seconds"], seconds);
     }
     let up = MockServer::start().await;
     Mock::given(matchers::body_partial_json(json!({"model":qwen})))

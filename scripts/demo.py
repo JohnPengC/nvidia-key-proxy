@@ -71,7 +71,7 @@ def verify(port, upstream, only_limit):
     if (status != 413 or json.loads(raw)["error"]["code"] != "prompt_tokens_exceeds_ceiling"
             or upstream.calls):
         raise RuntimeError("Expected a local 413 and zero upstream POSTs")
-    print("PASS  413 · upstream POSTs = 0")
+    print("PASS  413 | upstream POSTs = 0")
     if only_limit:
         return
     body["messages"][0]["content"] = "Hello"
@@ -80,7 +80,7 @@ def verify(port, upstream, only_limit):
             or json.loads(raw)["model"] != "demo/backup"
             or upstream.calls != ["demo/primary", "demo/backup"]):
         raise RuntimeError("Unexpected model selection")
-    print("PASS  my-chat → demo/primary (410) → demo/backup (200)")
+    print("PASS  my-chat -> demo/primary (410) -> demo/backup (200)")
     status, _, raw = request(port, path, dict(body, stream=True))
     if status != 200 or b"data: [DONE]" not in raw or upstream.calls[2:] != ["demo/backup"]:
         raise RuntimeError("SSE or retirement cache check failed")
@@ -88,7 +88,7 @@ def verify(port, upstream, only_limit):
     stats = json.loads(raw)["stats"] if status == 200 else {}
     if stats.get("failovers") != 2 or stats.get("sse", {}).get("completed") != 1:
         raise RuntimeError("Unexpected monitoring data")
-    print("PASS  SSE [DONE] · cached retirement · dashboard")
+    print("PASS  SSE [DONE] | cached retirement | dashboard")
 
 
 def run(serve=False, port=0, only_limit=False, *, binary=BINARY):
@@ -145,7 +145,7 @@ my-chat = "demo/primary"
                     summary = json.loads(report)
                     if not summary["complete"] or not summary["ok"] or summary["sent_requests"] != 2:
                         raise RuntimeError("Unexpected number of simulated probes")
-                    print("PASS  offline route preview · simulated text and stream probes")
+                    print("PASS  offline route preview | simulated text and stream probes")
                 if serve:
                     print(f"Local demo: http://127.0.0.1:{port}/dashboard  (Ctrl+C to stop)", flush=True)
                     process.wait()

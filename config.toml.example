@@ -87,7 +87,9 @@ admin_token = ""
 
 [model_aliases]
 # 用 --check-config 核对目录，按需加 --probe 发起真实推理。
+# 两个入口均请求 GLM。启用下方备用链和别名窗口后，分别用于日常任务和复杂推理。
 "my-chat" = "z-ai/glm-5.3-flash"
+"my-reasoning" = "z-ai/glm-5.3-flash"
 # 直接调用 Qwen，不先等待 GLM。此别名本身不启用故障转移。
 "qwen-fast" = "qwen/qwen4-35b-a3b"
 
@@ -99,6 +101,7 @@ admin_token = ""
 # 启用上面的备用链后，可单独限制某个别名等待主模型响应头的时间。
 # [alias_fallback_timeout_seconds]
 # "my-chat" = 30
+# "my-reasoning" = 180
 
 # 可选。主模型连续两次慢响应后暂时优先使用兼容备用，冷却后用正常请求试恢复。
 # [slow_model]
