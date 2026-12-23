@@ -145,6 +145,7 @@ pub struct Proxy {
     retired: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     retry_jitter_ms: u64,
     network_breaker: std::sync::Arc<NetworkBreaker>,
+    per_key_network_breakers: Arc<tokio::sync::RwLock<HashMap<String, NetworkBreaker>>>,
 
     timeout: crate::Timeout,
     active: activity::Registry,
@@ -427,6 +428,7 @@ impl Proxy {
                 config.network_breaker_threshold,
                 config.network_breaker_window_secs,
             )),
+            per_key_network_breakers: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             inject_stream_usage: config.inject_stream_usage,
 
             timeout: config.timeout.clone(),
@@ -613,6 +615,22 @@ impl Proxy {
         // 4xx、毫无对客户端的提示），不如在获取 key 之前就明确拒绝。（对其中任一端点
         // 发一个无效 key 也会在网关 404，因此我们无法据"端点缺失"与"鉴权失败"区分——
         // 只按 path 严格拒绝。）
+        // 从 Authorization header 提取 key（ Bearer <key> 格式），用于 per-key 网络熔断器查找。
+        let key_str = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+
+        // ── 显式拒绝不支持的 API 形态 ────────────────────────────────────
+        //
+        // NVIDIA 仅服务 OpenAI Chat Completions。它不暴露 OpenAI Responses API
+        //（`/v1/responses`）也不暴露 Anthropic Messages API（`/v1/messages`）——两者
+        // 上游都会 404。与其静默转发这些端点无法解析的 body（只会得到一个困惑的上游
+        // 4xx、毫无对客户端的提示），不如在获取 key 之前就明确拒绝。（对其中任一端点
+        // 发一个无效 key 也会在网关 404，因此我们无法据"端点缺失"与"鉴权失败"区分——
+        // 只按 path 严格拒绝。）
         if path.starts_with("/v1/responses") {
             return Ok(json_error(
                 warp::http::StatusCode::NOT_IMPLEMENTED,
@@ -635,28 +653,30 @@ impl Proxy {
         {
             return Ok(self.handle_models().await);
         }
-        if self.network_breaker.is_open() {
-            let retry_after = self.network_breaker.retry_after_secs();
-            warn!(
-                retry_after,
-                errors = self.network_breaker.errors.load(Ordering::Relaxed),
-                "全局网络熔断打开；直接拒绝（不发起上游调用）"
-            );
-
-            let body = serde_json::json!({
-                "error": {
-                    "message": "Upstream network unavailable (network circuit breaker open); retry later.",
-                    "type": "network_breaker_open",
-                }
-            })
-            .to_string();
-            let resp = warp::http::Response::builder()
-                .status(warp::http::StatusCode::SERVICE_UNAVAILABLE)
-                .header("content-type", "application/json")
-                .header("Retry-After", retry_after.to_string())
-                .body(Into::into(body))
-                .unwrap();
-            return Ok(resp);
+        if let Some(pkb) = self.per_key_network_breakers.read().await.get(&key_str) {
+            if pkb.is_open() {
+                let retry_after = pkb.retry_after_secs();
+                warn!(
+                    retry_after,
+                    errors = pkb.errors.load(Ordering::Relaxed),
+                    "Key {} per-key network circuit breaker open；直接拒绝（不发起上游调用）",
+                    key_str
+                );
+                let body = serde_json::json!({
+                    "error": {
+                        "message": "Upstream network unavailable (per-key network circuit breaker open); retry later.",
+                        "type": "per_key_network_breaker_open",
+                    }
+                })
+                .to_string();
+                let resp = warp::http::Response::builder()
+                    .status(warp::http::StatusCode::SERVICE_UNAVAILABLE)
+                    .header("content-type", "application/json")
+                    .header("Retry-After", retry_after.to_string())
+                    .body(Into::into(body))
+                    .unwrap();
+                return Ok(resp);
+            }
         }
 
         // 为本客户端请求生成一个唯一关联 id。所有上游尝试（含重试）将共享此 id，

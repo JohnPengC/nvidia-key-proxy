@@ -985,7 +985,29 @@ impl KeyPool {
                 }
             }
             for (key_str, handle) in to_update {
-                let was_disabled = self.reactivate_after_cooldown(&handle).await;
+                // S5 重检：在写锁内再次校验 state 是否仍是 Cooling/Disabled
+                // 且 ready_at 已过；否则并发的 mark_bad 已把 ready_at 推远，本次激活
+                // 应保持现状，不做无效重置。
+                let was_disabled = {
+                    let mut guard = handle.inner.write().await;
+                    let now = Instant::now();
+                    match guard.state {
+                        KeyState::Cooling { ready_at } if now >= ready_at => {
+                            guard.state = KeyState::Active;
+                            guard.weight = 1;
+                            guard.fail_count = 0;
+                            true
+                        }
+                        KeyState::Disabled { ready_at } if now >= ready_at => {
+                            guard.state = KeyState::Active;
+                            guard.weight = 1;
+                            guard.fail_count = 0;
+                            true
+                        }
+                        _ => false, // state 已被并发改动（被 mark_bad 推 forward 或 mark_good 恢复），
+                                   // 保持现状，不动。
+                    }
+                };
                 if was_disabled {
                     info!(key = %mask_key(&key_str), "冷却到期重新激活被禁用的 key（探测可能正在失败）");
                 } else {
